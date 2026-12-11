@@ -10,11 +10,11 @@
    save_state="y"
    date_written="2026-08-26 00:00:00"
    requires="4.73"
-   version="4.71"
+   version="4.83"
 >
 <description trim="y">
 <![CDATA[
-Cirrus Data Tracker v4.7.1
+Cirrus Data Tracker v4.8.3
 (patch releases put their third number into the plugin `version` attribute as
 a decimal digit -- 3.8.1 was 3.81 -- because MushClient parses it as a number.)
 
@@ -228,6 +228,28 @@ Type 'cdt help' for commands.
        player quoting it ends with their quote mark. -->
   <trigger match="^(?![|\[])(?:.*\s)?Aardwolf rejoices in the death of another MILLION monsters\.\s*$"
     enabled="y" group="cdt_double" regexp="y" script="OnMillionDouble" sequence="100"></trigger>
+  <!-- Aardwolf's birthday: an hour of double XP or double QP, announced the same way:
+       "Global Echo: Happy 30th Birthday Aardwolf!!! Another hour of Double Quest Points
+       to Celebrate!!". The game wraps it, so what comes after "Another hour of" can be
+       on the next line; that says which double it is. Its kills' bonus line, "You
+       receive N bonus experience points to celebrate Aardwolf's 30th birthday!", is
+       the usual bonus trigger's. -->
+  <trigger match="^Global Echo: Happy (?:\d+(?:st|nd|rd|th) )?Birthday Aardwolf!*\s+Another hour of\b(?&lt;rest&gt;.*)$"
+    enabled="y" group="cdt_double" regexp="y" script="OnBirthdayDouble" sequence="100"></trigger>
+  <trigger match="^\s*(?&lt;rest&gt;Double\s+(?:Quest\s+Points?|QP|Exp|Experience|XP)\b.*)$"
+    enabled="y" group="cdt_double" regexp="y" script="OnBirthdayDoubleRest" sequence="101" keep_evaluating="y" ignore_case="y"></trigger>
+  <!-- Double QP's bonus line, on a quest: "The gods reward you 37 bonus quest points to
+       celebrate Aardwolf's 30th birthday!". Shows double QP is running when the start
+       was missed (offline, a lost line). -->
+  <trigger match="^The gods reward you (?&lt;amount&gt;[\d,]+) bonus quest points? to celebrate Aardwolf's (?:\d+(?:st|nd|rd|th) )?birthday!*\s*$"
+    enabled="y" group="cdt_double" regexp="y" script="OnBirthdayQPBonus" sequence="100" keep_evaluating="y"></trigger>
+  <!-- The double command: "Double exp will expire in roughly 12 minutes." and
+       "Double quest points will expire in roughly 45 minutes." (each followed by why
+       it's running, which isn't needed). -->
+  <trigger match="^Double (?&lt;what&gt;exp|quest points) will expire in roughly (?&lt;n&gt;\d+) (?&lt;unit&gt;minute|hour)s?\.\s*$"
+    enabled="y" group="cdt_double" regexp="y" script="OnDoubleStatus" sequence="100" keep_evaluating="y"></trigger>
+  <trigger match="^Double (?&lt;what&gt;(?i:exp|xp|quest points?|qp)) is not currently running\.\s*$"
+    enabled="y" group="cdt_double" regexp="y" script="OnDoubleNotRunning" sequence="100" keep_evaluating="y" ignore_case="y"></trigger>
   <trigger match="^INFO: Bonus experience has now expired\.$"
     enabled="y" group="cdt_double" regexp="y" script="OnDoubleEnd" sequence="100"></trigger>
   <!-- cdt debug double: while a capture is open, every game line goes to the double
@@ -559,6 +581,7 @@ Type 'cdt help' for commands.
   <alias match="^cdt listen(.*)$" regexp="y" enabled="y" script="CmdListen" sequence="100"></alias>
   <alias match="^cdt archive(.*)$" regexp="y" enabled="y" script="CmdArchive" sequence="100"></alias>
   <alias match="^cdt events(.*)$" regexp="y" enabled="y" script="CmdEvents" sequence="100"></alias>
+  <alias match="^cdt epicmode(.*)$" regexp="y" enabled="y" script="CmdEpic" sequence="100"></alias>
   <alias match="^cdt (?:toggle|channel)(?:\s.*)?$" regexp="y" enabled="y" script="CmdEventsMoved" sequence="100"></alias>
   <alias match="^cdt reset(.*)$" regexp="y" enabled="y" script="CmdReset" sequence="100"></alias>
   <alias match="^cdt gag(.*)$" regexp="y" enabled="y" script="CmdGag" sequence="100"></alias>
@@ -591,7 +614,7 @@ local sqlite3 = require("sqlite3")
 -- =============================================================================
 -- CONSTANTS
 -- =============================================================================
-local PLUGIN_VERSION = "4.7.1"
+local PLUGIN_VERSION = "4.8.3"
 local GMCP_HANDLER_ID = "3e7dedbe37e44942dd46d264"
 local DB_VERSION = 43
 
@@ -662,8 +685,16 @@ local default_config = {
       goal      = {on = true, channel = "echo"},
       session   = {on = true, channel = "echo"},
       wrapup    = {on = true, channel = "echo"},
+      -- Off until turned on. every: minutes; fields: a comma list (a string, not a
+      -- table: saved settings are deep-merged, which would keep removed list items).
+      periodic  = {on = false, channel = "echo", every = 60, fields = "xp,lvl,pup,qp,gold,kills"},
    },
    gag_channel_echo = true,
+   -- Epic mode (cdt epicmode): events that go to the group channel go to epic_channel
+   -- instead (spouse until you choose another). The events' own channel settings are
+   -- never touched, so turning it off is exact.
+   epic = false,
+   epic_channel = "spouse",
    -- Tell the player when the plugin file on disk differs from the one that loaded (4.4.9).
    -- Off: the 5-minute check does not run.
    update_notice = true,
@@ -1263,7 +1294,7 @@ end
 -- The first word of every cdt command, for "did you mean" on a typo.
 CDT_COMMANDS = {
    "gains", "dmg", "tier", "redo", "build", "instinct", "mastery", "potential", "snapshot",
-   "dtrack", "listen", "archive", "export", "config", "gag", "events", "flags",
+   "dtrack", "listen", "archive", "export", "config", "gag", "events", "epicmode", "flags",
    "db", "rebuild", "reset", "unstick", "reload", "update", "debug", "version", "help", "toggle", "heal",
 }
 
@@ -1393,7 +1424,7 @@ end
 -- =============================================================================
 -- EVENTS - the automatic reports (cdt events)
 -- =============================================================================
-EVENT_ORDER = {"level", "powerup", "quest", "cp", "gq", "double", "milestone", "goal", "session", "wrapup"}
+EVENT_ORDER = {"level", "powerup", "quest", "cp", "gq", "double", "milestone", "goal", "session", "wrapup", "periodic"}
 EVENT_INFO = {
    level     = "level-ups",
    powerup   = "powerups",
@@ -1405,6 +1436,7 @@ EVENT_INFO = {
    goal      = "a goal reached",
    session   = "a tracked session's summary when it ends",
    wrapup    = "the day's totals when Aardwolf's day ends",
+   periodic  = "your gains every hour, or the interval you set",
 }
 -- Which number a level-up or powerup line shows, and its label in the line.
 EVENT_COUNTS = {
@@ -1440,9 +1472,79 @@ function EventSettings(evt)
    return e
 end
 function EventOn(evt) return EventSettings(evt).on ~= false end
+-- True when a channel setting is the group channel: gtell or any short form the game
+-- takes (gt, gte, gtel), in any case, with or without anything after it.
+function IsGroupChannel(ch)
+   local w = ((ch or ""):match("^%s*(%S+)") or ""):lower()
+   return #w >= 2 and ("gtell"):sub(1, #w) == w
+end
+
+-- Epic mode sends the group channel's events to the epic channel (spouse unless you
+-- chose another with cdt epicmode channel); all else is as set.
+EPIC_CHANNEL = "spouse"
+function EpicChannel()
+   local ch = config.epic_channel
+   if type(ch) ~= "string" or ch == "" or IsGroupChannel(ch) then return EPIC_CHANNEL end
+   return ch
+end
 function EventChannel(evt)
    local ch = EventSettings(evt).channel
-   return (ch and ch ~= "") and ch or "echo"
+   ch = (ch and ch ~= "") and ch or "echo"
+   if config.epic and IsGroupChannel(ch) then return EpicChannel() end
+   return ch
+end
+
+-- cdt epicmode [on|off|status|channel <ch>] epics are huge
+-- groups where the leader's orders must stay readable, so nothing automatic may go to
+-- the group channel.
+function CmdEpic(name, line, wildcards)
+   local raw = ((wildcards and wildcards[1]) or ""):match("^%s*(.-)%s*$")
+   local words = {}
+   for w in raw:gmatch("%S+") do words[#words + 1] = w end
+   local arg = (words[1] or ""):lower()
+   local usage = "[CDT] Usage: cdt epicmode [on|off|status] | cdt epicmode channel <channel>"
+   if arg == "channel" then
+      if not words[2] or words[3] then
+         ColourNote("yellow", "", usage)
+         EchoLocal("@D[@wEpic mode sends group channel events to @C" .. EpicChannel() .. "@D]")
+         ShowChannelList("  ")
+         return
+      end
+      if IsGroupChannel(words[2]) then
+         ColourNote("yellow", "", "[CDT] Epic mode keeps events off the group channel, so that can't be its channel.")
+         ShowChannelList("  ")
+         return
+      end
+      local checked = CheckChannel(words[2], usage)
+      if not checked then return end
+      config.epic_channel = checked
+      state_save()
+      EchoLocal("@D[@wEpic mode sends group channel events to @C" .. checked .. "@D" ..
+         (config.epic and "" or " (when it is on)") .. "]")
+      return
+   end
+   if words[2] then ColourNote("yellow", "", usage) return end
+   local was = config.epic and true or false
+   if arg == "on" then config.epic = true
+   elseif arg == "off" then config.epic = false
+   elseif arg == "" or arg == "toggle" then config.epic = not was
+   elseif arg ~= "status" then
+      ColourNote("yellow", "", usage)
+      return
+   end
+   if arg ~= "status" then state_save() end
+   local moved = {}
+   for _, evt in ipairs(EVENT_ORDER) do
+      if IsGroupChannel(EventSettings(evt).channel) then moved[#moved + 1] = evt end
+   end
+   local list = #moved > 0 and table.concat(moved, ", ") or "none go to the group channel"
+   if config.epic then
+      EchoLocal("@D[@wEpic mode @GON@D: @wevents for the group channel go to @C" .. EpicChannel() .. "@w instead (" .. list .. ")@D]")
+   else
+      EchoLocal("@D[@wEpic mode @ROFF@D: @wevents are back on the channels you set" ..
+         (#moved > 0 and " (" .. list .. " on the group channel)" or "") ..
+         "@D; epic channel: @C" .. EpicChannel() .. "@D]")
+   end
 end
 
 -- Saved settings from before cdt events kept a toggle and a channel per event, and
@@ -1744,6 +1846,15 @@ function CmdListen(name, line, wildcards)
    ch = (ch or ""):lower()
    toggle = (toggle or ""):lower()
 
+   -- These take one word: refuse extras rather than act on the first and drop the rest.
+   local one_word = {allow = "<player name>", remove = "<player name>",
+      clanallow = "<clan name>", clanremove = "<clan name>"}
+   if one_word[ch] and raw:match("^%S+%s+%S+%s+%S") then
+      ColourNote("yellow", "", "[CDT] Usage: cdt listen " .. ch .. " " .. one_word[ch])
+      ColourNote("yellow", "", "[CDT] One name at a time. Nothing was changed.")
+      return
+   end
+
    if ch == "allow" then
       local pname = toggle
       if pname == "" then
@@ -1806,9 +1917,15 @@ function CmdListen(name, line, wildcards)
    end
 
    if not config.listen then config.listen = {} end
-   if toggle == "on" then config.listen[ch] = true
-   elseif toggle == "off" then config.listen[ch] = false
-   else config.listen[ch] = not config.listen[ch] end
+   -- Only the bare command toggles: a mistyped word must not flip the channel.
+   local word = (raw:match("^%S+%s*(.-)$") or ""):lower()
+   if word == "on" then config.listen[ch] = true
+   elseif word == "off" then config.listen[ch] = false
+   elseif word == "" or word == "toggle" then config.listen[ch] = not config.listen[ch]
+   else
+      ColourNote("yellow", "", "[CDT] Usage: cdt listen " .. ch .. " [on|off]   Nothing was changed.")
+      return
+   end
 
    local on = config.listen[ch]
    ColourNote("cyan", "", "[CDT] Listen " .. ch .. ": ",
@@ -2903,9 +3020,13 @@ function WeekStartName()
    return WEEK_DAYS[d] and d or "monday"
 end
 
--- The Unix time this day/week/month/year began, in the timezone times are shown in
--- (the week starts on the cdt config weeklystart day).
+-- The Unix time this hour/day/week/month/year began, in the timezone times are shown
+-- in (the week starts on the cdt config weeklystart day).
 function LocalPeriodStart(period, ts)
+   if period == "hour" then
+      local t = TZDate("*t", tonumber(ts) or os.time())
+      return (tonumber(ts) or os.time()) - t.min * 60 - t.sec
+   end
    if period == "day" then return LocalDayStart(ts) end
    if period == "week" then return LocalDayStart(ts, true) end
    local t = TZDate("*t", tonumber(ts) or os.time())
@@ -2915,9 +3036,10 @@ function LocalPeriodStart(period, ts)
    return TZTime(t)
 end
 
--- The same by Aardwolf's clock, US Eastern: its day, Monday week, month and year.
+-- The same by Aardwolf's clock, US Eastern: its hour, day, Monday week, month and year.
 function EasternPeriodStart(period, ts)
    ts = tonumber(ts) or os.time()
+   if period == "hour" then return ts - (ts + EasternOffsetHours(ts) * 3600) % 3600 end
    if period == "day" then return EasternDayStart(ts) end
    if period == "week" then return EasternDayStart(ts, true) end
    local y, m = os.date("!%Y-%m", ts + EasternOffsetHours(ts) * 3600):match("(%d+)-(%d+)")
@@ -6839,16 +6961,28 @@ function HealSliceStart(t)
 end
 
 -- 4.4.1: heal records from before keep a player's pretitle, and some were filed under an
--- earlier half hour. Put right at every load; once done, it finds nothing to change.
-function RepairHealRecords()
-   if not db then return end
+-- earlier half hour. Heals recorded since are saved right, so this only has old rows to
+-- put right: it runs once per database, then the heal_repair marker (in player_totals)
+-- says it's done and later loads skip it -- reading every heal row at each load was
+-- most of a load's time, and slow with the database on a network drive. Raise
+-- HEAL_REPAIR_LEVEL if the repair ever changes, to run it once more. force runs it
+-- whatever the marker says (an archive brought back can hold old rows).
+HEAL_REPAIR_LEVEL = 1
+
+function RepairHealRecords(force)
+   if not db or migration_blocked then return end
+   if not force and GetPlayerTotal("heal_repair") >= HEAL_REPAIR_LEVEL then return end
+   local all_ok = true
+   local function run(sql)
+      if not db_exec(sql) then all_ok = false end
+   end
    local function rename(tbl, col, extra)
       if not DbTableExists("main", tbl) then return end
       for _, r in ipairs(db_query(string.format("SELECT DISTINCT %s AS n FROM %s WHERE %s LIKE '%% %%'%s",
             col, tbl, col, extra or ""))) do
          local new = PlayerName(r.n, true)
          if new ~= r.n then
-            db_exec(string.format("UPDATE %s SET %s = %s WHERE %s = %s%s", tbl, col, fixsql(new), col,
+            run(string.format("UPDATE %s SET %s = %s WHERE %s = %s%s", tbl, col, fixsql(new), col,
                fixsql(r.n), extra or ""))
          end
       end
@@ -6859,9 +6993,13 @@ function RepairHealRecords()
    rename("group_heals", "target")
    for _, tbl in ipairs({"heal_log", "heal_given", "group_heals"}) do
       if DbTableExists("main", tbl) then
-         db_exec(string.format("UPDATE %s SET slice_start = time - time %% %d WHERE time > 0 AND " ..
+         run(string.format("UPDATE %s SET slice_start = time - time %% %d WHERE time > 0 AND " ..
             "slice_start <> time - time %% %d", tbl, DAMAGE_SLICE_SECS, DAMAGE_SLICE_SECS))
       end
+   end
+   -- Marked done only when every change went in; otherwise the next load tries again.
+   if all_ok and GetPlayerTotal("heal_repair") < HEAL_REPAIR_LEVEL then
+      SetPlayerTotal("heal_repair", HEAL_REPAIR_LEVEL)
    end
 end
 
@@ -7670,6 +7808,48 @@ function OnExpBonus(name, line, wildcards)
    DoubleBonusSeen(amount, "bonus line")
 end
 
+-- The game's own `double` command is the source of truth for what double is running
+-- and for how long. CDT sends it when it sees a bonus nothing announced: a kill's
+-- double XP bonus with no double known, a quest paid double QP, or QP left over that
+-- nothing explains. The reply is read by OnDoubleStatus / OnDoubleNotRunning. Asked at
+-- most every 20 s (one reply covers exp and QP), and not again for 15 minutes for a
+-- kind the game said wasn't running (force: a line that can only come from a double).
+-- The command only knows the mud-wide doubles, so a personal bonus never gets asked
+-- about twice in a row.
+double_ask = {last = 0, quiet = {xp = 0, qp = 0}, none_at = {xp = 0, qp = 0},
+   last_tick = 0, refine_pending = false, refine_until = 0}
+DOUBLE_ASK_GAP, DOUBLE_ASK_QUIET = 20, 900
+
+function DoubleAsk(kind, why, force)
+   local now = os.time()
+   if IsConnected and not IsConnected() then return false end
+   if not force and now < (double_ask.quiet[kind] or 0) then return false end
+   if now - double_ask.last < DOUBLE_ASK_GAP then return false end
+   double_ask.last = now
+   DoubleLogEvent("asking the game with double: " .. (why or "?"))
+   DebugNote("Asking the game with double (" .. (why or "?") .. ")")
+   SendNoEcho("double")
+   return true
+end
+
+-- The double command gives the time left rounded to the minute. Asked again at the
+-- next game tick (comm.tick) it gives it as of the tick, which is the time left
+-- to within a second or so. So a reading CDT asked for that wasn't taken at a tick
+-- is followed by one more, at the next tick, and that one sets the end. One extra
+-- command per reading, never more.
+function OnCommTick()
+   local now = os.time()
+   double_ask.last_tick = now
+   if not double_ask.refine_pending then return end
+   double_ask.refine_pending = false
+   if IsConnected and not IsConnected() then return end
+   double_ask.last = now
+   double_ask.refine_until = now + 3
+   DoubleLogEvent("asking the game with double: the next tick, for the exact time left")
+   DebugNote("Asking the game with double at the tick, for the exact time left")
+   SendNoEcho("double")
+end
+
 -- A kill's double bonus showed: "You receive N bonus experience points." in most
 -- doubles, "... in honor of <player> reaching superhero." in a superhero's double.
 function DoubleBonusSeen(amount, what)
@@ -7694,7 +7874,14 @@ function DoubleBonusSeen(amount, what)
    end
    DoubleLogEvent(what .. " +" .. amount .. ": bonus kill")
 
-   if not state.current.double_active and state.current.dbl_consec_bonus >= 3 then
+   -- Two bonus kills in a row with no double known: the game says if one's running.
+   if not state.current.double_active and state.current.dbl_consec_bonus == 2 then
+      DoubleAsk("xp", "2 kills in a row with a bonus line and no double known")
+   end
+   -- Three in a row starts one on CDT's own judgement, unless the game just said none
+   -- is running (a personal bonus, not a mud-wide double).
+   if not state.current.double_active and state.current.dbl_consec_bonus >= 3
+      and os.time() >= (double_ask.quiet.xp or 0) then
       ActivateDouble(nil, "3 kills in a row with a bonus line")
    end
 end
@@ -8123,6 +8310,10 @@ function FinalizeQuestRecord()
          q.tier, q.remort, q.redo, q.opk or -1, q.hardcore or -1))
    end
 
+   -- Double QP (GMCP's double flag) with no double QP known: the game's double command
+   -- says what's running and for how long.
+   if (tonumber(q.double) or 0) > 0 then DoubleAsk("qp", "a quest paid double QP") end
+
    if EventOn("quest") then
       local chan = EventChannel("quest")
       local msg = string.format(
@@ -8134,9 +8325,15 @@ function FinalizeQuestRecord()
       if q.mccp_qp > 0 then table.insert(qp_notes, "@M" .. q.mccp_qp .. "mccp") end
       if opk > 0 then table.insert(qp_notes, "@R" .. opk .. "opk") end
       if hc > 0 then table.insert(qp_notes, "@r" .. hc .. "hc") end
-      -- GMCP doesn't itemise the daily blessing: it is what totqp has left over.
+      -- GMCP doesn't itemise the daily blessing or a double QP bonus: what totqp has
+      -- left over is shown, the blessing as its own figure when its line was seen and
+      -- the rest, anything unaccounted for, as other.
       local rest = q.totqp - q.qp - q.tier_qp - q.lucky_qp - q.mccp_qp - opk - hc
-      if rest > 0 then
+      if blessing > 0 and blessing <= rest then
+         table.insert(qp_notes, "@C" .. blessing .. "daily")
+         rest = rest - blessing
+         if rest > 0 then table.insert(qp_notes, "@w" .. rest .. "other") end
+      elseif rest > 0 then
          table.insert(qp_notes, (q.daily == 1 and "@C" .. rest .. "daily" or "@w" .. rest .. "other"))
       end
       if #qp_notes > 0 then msg = msg .. " @D(+" .. table.concat(qp_notes, "@D+") .. "@D)" end
@@ -8792,6 +8989,10 @@ function BeginGameSession()
    game_session_started = true
    StartSession()
    DoubleResume()
+   DoubleAsk("xp", "login or reload", true)
+   if config.epic then
+      EchoLocal("@D[@wEpic mode is still @GON@D: @wgroup channel events go to @C" .. EpicChannel() .. "@w (cdt epicmode off)@D]")
+   end
    DmgMeterAutoStart()
    SendNoEcho("protocol gmcp sendchar")
    RequestWhois()
@@ -8827,6 +9028,8 @@ function OnPluginBroadcast(msg, id, name, text)
    elseif text == "comm.quest" then
       local ok, data = pcall(gmcp, "comm.quest")
       if ok and data then HandleCommQuest(data) end
+   elseif text == "comm.tick" then
+      OnCommTick()
    elseif text == "room.info" then
       local ok, data = pcall(gmcp, "room.info")
       if ok and data then HandleRoomInfo(data) end
@@ -9437,6 +9640,16 @@ function DoubleAnnouncement(msg)
       or text:match("^For the next (%d+) minutes experience is doubled")
       or text:match("^For the next (%d+) minutes all experience is doubled")
    if mins then return "start", tonumber(mins) end
+   -- Aardwolf's birthday: "Global Echo: Happy 30th Birthday Aardwolf!!! Another hour of
+   -- Double Quest Points to Celebrate!!" (or of double XP). Without the words after
+   -- "Another hour of" it can't be told which: the text trigger waits for them.
+   local rest = text:match("^Global Echo: Happy %d*%a* ?Birthday Aardwolf!*%s+Another hour of(.*)$")
+   if rest then
+      local kind = BirthdayDoubleKind(rest)
+      if kind == "xp" then return "start", BIRTHDAY_DOUBLE_MINS end
+      if kind == "qp" then return "qp", BIRTHDAY_DOUBLE_MINS end
+      return nil
+   end
    -- "You hear a loud roar from X and the world appears calmer for a while. Aardwolf
    -- rejoices in the death of another MILLION monsters.": the sentence can come late
    -- in the line. Not a whois history copy ("| ...", "[date] ...") or a player's quote.
@@ -9461,6 +9674,8 @@ function HandleCommChannel(data)
    if found == "start" then
       ActivateDouble(mins, "GMCP " .. chan .. " message: " .. msg:gsub("@.", ""), nil, overwrite)
       DebugNote("Double XP started (via GMCP comm.channel, chan=" .. chan .. ", " .. (mins or "?") .. " min)")
+   elseif found == "qp" then
+      DoubleQPStarted(mins)
    elseif found == "end" then
       DeactivateDouble("GMCP " .. chan .. " message: " .. msg:gsub("@.", ""))
       DebugNote("Double XP ended (via GMCP comm.channel, chan=" .. chan .. ")")
@@ -9734,6 +9949,130 @@ MILLION_DOUBLE_MINS = 60
 function OnMillionDouble(name, line, wildcards)
    ActivateDouble(MILLION_DOUBLE_MINS, "game line: " .. line, line, true)
    DebugNote("Double XP started (a million monsters, " .. MILLION_DOUBLE_MINS .. " min)")
+end
+
+BIRTHDAY_DOUBLE_MINS = 60
+
+BIRTHDAY_REST_SECS = 5
+local birthday_pending        -- {time, line}: the start of the line, awaiting its end
+
+-- What the words after "Another hour of" announce: "qp", "xp", or nil when they
+-- aren't there (the game wrapped the line) or say neither.
+function BirthdayDoubleKind(rest)
+   local r = (rest or ""):gsub("@.", ""):lower()
+   if r:find("^%s*double%s+quest%s+point") or r:find("^%s*double%s+qp%f[%A]") then return "qp" end
+   if r:find("^%s*double%s+exp") or r:find("^%s*double%s+xp%f[%A]") then return "xp" end
+   return nil
+end
+
+-- The birthday double, once it's known which. Double XP: an hour from now, or
+-- longer if a double already running ends later. Double QP: no XP tracking; CDT
+-- says so (each quest's doubling is read from the quest itself, as always).
+function BirthdayDouble(kind, line)
+   birthday_pending = nil
+   if kind == "xp" then
+      ActivateDouble(BIRTHDAY_DOUBLE_MINS, "game line: " .. line, line)
+      DebugNote("Double XP started (Aardwolf's birthday, " .. BIRTHDAY_DOUBLE_MINS .. " min)")
+   elseif kind == "qp" then
+      DoubleQPStarted(BIRTHDAY_DOUBLE_MINS)
+   end
+end
+
+function OnBirthdayDouble(name, line, wildcards)
+   local kind = BirthdayDoubleKind(wildcards.rest)
+   if kind then return BirthdayDouble(kind, line) end
+   birthday_pending = {time = os.time(), line = line}
+   DebugNote("Birthday double announced; its kind comes on the next line")
+end
+
+-- "Double Quest Points to Celebrate!!": the wrapped end of the birthday line, if
+-- that came just before. Any other line starting "Double ..." is left alone.
+function OnBirthdayDoubleRest(name, line, wildcards)
+   local p = birthday_pending
+   if not p or os.time() - p.time > BIRTHDAY_REST_SECS then return end
+   -- The double command's lines start "Double exp ..." too: not the birthday line's end.
+   if line:find("will expire in", 1, true) or line:find("is running", 1, true)
+      or line:find("currently running", 1, true) then return end
+   local kind = BirthdayDoubleKind(wildcards.rest)
+   if kind then BirthdayDouble(kind, p.line .. " " .. line) end
+end
+
+-- Double QP started (or, from the double command, found running). Said once while
+-- it runs: a GMCP copy and the text line of the same announcement, or the double
+-- command typed again, only move its end.
+local double_qp_until = 0
+function DoubleQPStarted(minutes, found)
+   local now = os.time()
+   local known = double_qp_until > now
+   double_qp_until = now + (minutes or 60) * 60
+   if known then return end
+   DebugNote("Double QP " .. (found and "running" or "started") .. " (" .. (minutes or "?") .. " min)")
+   if EventOn("double") then
+      Report(EventChannel("double"), "@D[@CCDT@D] @D[@YDOUBLE QP " ..
+         (found and (minutes and ("@GON @D(@w" .. minutes .. " min left@D)]") or "@GON@D]")
+          or ("@GSTARTED @D(@w" .. (minutes or 60) .. " min@D)]")))
+   end
+end
+
+-- A quest's birthday bonus line: double QP is running. Said once if it wasn't known;
+-- how long is left isn't, so it's taken as up to an hour.
+function OnBirthdayQPBonus(name, line, wildcards)
+   local now = os.time()
+   if double_qp_until > now then return end
+   -- Only a double pays it: ask how long is left; if no answer comes, say it's on.
+   if DoubleAsk("qp", "the birthday QP bonus line", true) then
+      DoAfterSpecial(8, "DoubleQPUnanswered(" .. now .. ")", 12)
+   else
+      DoubleQPStarted(nil, true)
+   end
+end
+
+function DoubleQPUnanswered(asked)
+   if double_qp_until > os.time() or (double_ask.none_at.qp or 0) >= asked then return end
+   DoubleQPStarted(nil, true)
+end
+
+-- "Double exp is not currently running." / "Double QP is not currently running.": the
+-- game says there's none. A double XP CDT thought was on ends now; a double QP is
+-- cleared. Not asked again for that kind for 15 minutes.
+function OnDoubleNotRunning(name, line, wildcards)
+   local now = os.time()
+   local what = (wildcards.what or ""):lower()
+   local kind = (what == "qp" or what:find("quest", 1, true)) and "qp" or "xp"
+   double_ask.quiet[kind] = now + DOUBLE_ASK_QUIET
+   double_ask.none_at[kind] = now
+   if kind == "qp" then
+      double_qp_until = 0
+   elseif state.current.double_active then
+      DeactivateDouble("double command: " .. line)
+      DebugNote("Double XP ended (the double command says it isn't running)")
+   end
+end
+
+-- The double command's answer. Double exp running that CDT missed (it started while
+-- offline, or its line was lost) starts double XP tracking; one CDT has, with an end
+-- more than 2 minutes off, takes the game's end. Its "roughly" is only a guide: the
+-- game's own end message still ends it, and it lasts while kills show bonus lines.
+function OnDoubleStatus(name, line, wildcards)
+   local mins = tonumber(wildcards.n) or 0
+   if wildcards.unit == "hour" then mins = mins * 60 end
+   local ask_kind = wildcards.what == "quest points" and "qp" or "xp"
+   double_ask.quiet[ask_kind] = 0
+   -- A reading at a tick (the second one asked for, or one that fell on a tick) is
+   -- the time left as of that moment. One CDT asked for at any other time is rounded
+   -- to the minute: one more at the next tick follows.
+   local now = os.time()
+   local exact = now <= (double_ask.refine_until or 0) or now - (double_ask.last_tick or 0) <= 1
+   if not exact and now - (double_ask.last or 0) <= 5 and mins > 0 then double_ask.refine_pending = true end
+   if wildcards.what == "quest points" then return DoubleQPStarted(mins, true) end
+   if mins <= 0 then return end
+   local c = state.current
+   if not c.double_active then
+      ActivateDouble(mins, "double command: " .. line, line)
+      DebugNote("Double XP found running by the double command (" .. mins .. " min left)")
+   elseif exact or math.abs((tonumber(c.double_until) or 0) - (os.time() + mins * 60)) > 120 then
+      ActivateDouble(mins, "double command: " .. line, line, true)
+   end
 end
 
 function OnDoubleEnd(name, line, wildcards)
@@ -10707,6 +11046,215 @@ function WrapupLine(day_start, next_start)
    return BuildGainsReportLine("overview", sc, t, (ScopeActiveSecs(sc)))
 end
 
+-- =============================================================================
+-- The periodic report (cdt events periodic): every hour, or every N minutes, one
+-- line with the gains of the span that just ended, in the fields chosen. Only
+-- lengths that divide the day evenly can be chosen, and spans count from midnight on
+-- Aardwolf's clock (US Eastern, as the day's wrap-up does), shown in 24-hour time,
+-- so every span falls on the clock: 14:00-15:00, 14:30-15:00, 12:00-15:00 for every
+-- 3h. Missed
+-- spans (offline, or the plugin not loaded) come next time, up to
+-- PERIODIC_MAX_LINES from the last day, and a span with nothing in it is skipped.
+-- =============================================================================
+PERIODIC_MAX_LINES = 3
+PERIODIC_CHOICES = {5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720}
+PERIODIC_CHOICE_SET = {}
+for _, m in ipairs(PERIODIC_CHOICES) do PERIODIC_CHOICE_SET[m] = true end
+PERIODIC_FIELD_ORDER = {"xp", "double", "lvl", "pup", "qp", "gold", "tp", "trains", "kills",
+   "quests", "cps", "gqs", "bloot"}
+PERIODIC_FIELD_INFO = {
+   xp = "all XP", double = "the double XP share of it", lvl = "levels (hidden at 0)",
+   pup = "powerups (hidden at 0)", qp = "quest points", gold = "gold", tp = "trivia points",
+   trains = "trains", kills = "kills", quests = "quests done", cps = "campaigns done",
+   gqs = "GQs finished", bloot = "bloot (regular and skinned)",
+}
+PERIODIC_DEFAULT_FIELDS = "xp,lvl,pup,qp,gold,kills"
+PERIODIC_FIELD_ALIASES = {level = "lvl", levels = "lvl", pups = "pup", powerup = "pup", powerups = "pup",
+   exp = "xp", dbl = "double", quest = "quests", cp = "cps", campaigns = "cps", gq = "gqs", kill = "kills",
+   train = "trains"}
+
+function PeriodicMins()
+   local m = math.floor(tonumber(EventSettings("periodic").every) or 60)
+   if not PERIODIC_CHOICE_SET[m] then m = 60 end
+   return m
+end
+
+-- The chosen fields as a set, kept to the known ones.
+function PeriodicFields()
+   local set = {}
+   for f in tostring(EventSettings("periodic").fields or PERIODIC_DEFAULT_FIELDS):gmatch("[^,%s]+") do
+      f = PERIODIC_FIELD_ALIASES[f:lower()] or f:lower()
+      if PERIODIC_FIELD_INFO[f] then set[f] = true end
+   end
+   return set
+end
+
+function PeriodicFieldsText(set)
+   local out = {}
+   for _, f in ipairs(PERIODIC_FIELD_ORDER) do
+      if set[f] then out[#out + 1] = f end
+   end
+   return table.concat(out, ",")
+end
+
+-- The span ts is in: its start, the start of the one after it, and its start as
+-- read on Aardwolf's clock (for the label). Spans are cut on the Aardwolf wall
+-- clock, so they stay on it through daylight saving changes. A span the clock
+-- change falls inside is split there: in spring the 01:00-02:00 hour ends when the
+-- clock jumps to 03:00 (02:00-03:00 never happens); in autumn 01:00-02:00 happens
+-- twice, as two spans with the same label.
+function PeriodicSpan(ts)
+   local secs = PeriodicMins() * 60
+   local wall = ts + EasternOffsetHours(ts) * 3600
+   local into = wall % secs                    -- secs divides a day, so spans start at midnight
+   local start, stop = ts - into, ts - into + secs
+   local y = tonumber(os.date("!%Y", ts))
+   for _, change in ipairs({NthSundayDay(y, 3, 2) * 86400 + 7 * 3600, NthSundayDay(y, 11, 1) * 86400 + 6 * 3600}) do
+      if change > start and change <= ts then start = change end
+      if change > ts and change < stop then stop = change end
+   end
+   return start, stop, wall - into
+end
+
+function PeriodicMinsText(m)
+   if m % 60 == 0 then return m == 60 and "1 hr" or (m / 60) .. " hr" end
+   return m .. " min"
+end
+
+function PeriodicChoicesText()
+   local out = {}
+   for _, m in ipairs(PERIODIC_CHOICES) do out[#out + 1] = m % 60 == 0 and (m / 60 .. "h") or tostring(m) end
+   return table.concat(out, " ")
+end
+
+function PeriodicLine(from, to)
+   local mins = PeriodicMins()
+   local _, _, wall = PeriodicSpan(from)
+   local label = (mins == 60 and "Hourly" or ("Every " .. PeriodicMinsText(mins))) ..
+      " " .. os.date("!%H:%M", wall) .. "-" .. os.date("!%H:%M", wall + mins * 60)
+   local sc = {key = "range", start = from, stop = to, label = label, line = label:lower()}
+   local t = ScopeTotals(sc, OVERVIEW_WANT)
+   local x = t.xp
+   local bloot = (t.bloot.total or 0) + (t.bloot.skin and t.bloot.skin.total or 0)
+   local earned = (x.total or 0) + (t.qp or 0) + (t.gold.total or 0) + (t.tp or 0) + (t.trains or 0) +
+      (t.level.n or 0) + (t.pup.n or 0) + (x.kills or 0) + bloot
+   if earned == 0 then return nil end
+   local active = ScopeActiveSecs(sc)
+   local title = "@D[@CCDT@D] @D[@w" .. label
+   -- The time played shows only when it was less than the whole span.
+   if active and active < (to - from) - 60 then title = title .. " @D(@w" .. FormatTimeShort(active) .. "@D)" end
+   local parts = {title .. "@D]"}
+   local function add(txt) parts[#parts + 1] = "@D| " .. txt end
+   local f = PeriodicFields()
+   if f.xp then add("@W" .. short_value(x.total) .. " @wxp") end
+   if f.double then add("@W" .. short_value(x.double) .. " @wdouble") end
+   if f.lvl and t.level.n > 0 then add("@W" .. comma_value(t.level.n) .. " @wlvl") end
+   if f.pup and t.pup.n > 0 then add("@W" .. comma_value(t.pup.n) .. " @wpup") end
+   if f.qp then add("@W" .. comma_value(t.qp) .. "@wqp") end
+   if f.gold then add("@Y" .. short_value(t.gold.total) .. "@wg") end
+   if f.tp then add("@W" .. comma_value(t.tp) .. "@wtp") end
+   if f.trains then add("@W" .. comma_value(t.trains) .. "@wtr") end
+   if f.kills then add("@W" .. short_value(x.kills) .. " @wkills") end
+   if f.quests then add("@W" .. comma_value(t.quests.done) .. "@wq") end
+   if f.cps then add("@W" .. comma_value(t.cps.done) .. "@wcp") end
+   if f.gqs then add("@W" .. comma_value(t.gqs.finished) .. "@wgq") end
+   if f.bloot then add("@M" .. comma_value(bloot) .. " @wbloot") end
+   return table.concat(parts, " ")
+end
+
+-- From the 30-second flush: report each span that has ended since the last check.
+-- state.periodic_from is the start of the first span not yet reported.
+function CheckPeriodicReport()
+   if not EventOn("periodic") then
+      state.periodic_from = nil
+      return
+   end
+   local now = os.time()
+   local cur = PeriodicSpan(now)
+   local from = tonumber(state.periodic_from)
+   if not from or from > cur then
+      state.periodic_from = cur
+      return
+   end
+   if from == cur then return end
+   state.periodic_from = cur
+   state_save()
+   if not db then return end
+   -- The kills of the last half minute are still in the buffer: save them first.
+   FlushKillBuffer()
+   if quest_pending then FinalizeQuestRecord() end
+   local p = math.max(from, (PeriodicSpan(now - 86400)))
+   local lines = {}
+   while p < cur do
+      local s, nxt = PeriodicSpan(p)
+      if nxt <= p then break end
+      local line = PeriodicLine(p, math.min(nxt, cur))
+      if line then lines[#lines + 1] = line end
+      p = nxt
+   end
+   for i = math.max(1, #lines - PERIODIC_MAX_LINES + 1), #lines do
+      Report(EventChannel("periodic"), lines[i])
+   end
+end
+
+-- cdt events periodic every|show|hide|reset ...; true when it was one of these.
+function CmdEventsPeriodic(words)
+   local e = config.events.periodic
+   local what = (words[2] or ""):lower()
+   if what == "every" then
+      -- 30, 30m, 30min, 2h, 2hr, 2hours, or the unit as its own word: 2 h, 30 min
+      local n, unit = (words[3] or ""):lower():match("^(%d+)([mh]?)%a*$")
+      if n and unit == "" and words[4] then unit = (words[4]:lower():match("^([mh])%a*$")) or "?" end
+      if words[5] then n = nil end
+      local mins = n and tonumber(n) * (unit == "h" and 60 or 1)
+      if not mins or not PERIODIC_CHOICE_SET[mins] then
+         ColourNote("yellow", "", "[CDT] Usage: cdt events periodic every <interval>")
+         ColourNote("silver", "", "  One that fits the clock: " .. PeriodicChoicesText() .. "  (minutes, or h for hours)")
+         return true
+      end
+      e.every = mins
+      state.periodic_from = nil       -- spans count from the next check, at the new length
+      state_save()
+      EchoLocal("@D[@wEvent @Wperiodic@w every @Y" .. PeriodicMinsText(mins) .. "@D]")
+      return true
+   end
+   if what == "show" or what == "hide" then
+      local set, bad = PeriodicFields(), {}
+      local listed = table.concat(words, " ", 3)
+      for f in listed:gmatch("[^,%s]+") do
+         local k = PERIODIC_FIELD_ALIASES[f:lower()] or f:lower()
+         if k == "all" and what == "show" then
+            for _, name in ipairs(PERIODIC_FIELD_ORDER) do set[name] = true end
+         elseif PERIODIC_FIELD_INFO[k] then
+            set[k] = what == "show" or nil
+         else
+            bad[#bad + 1] = f
+         end
+      end
+      if listed == "" or #bad > 0 then
+         if #bad > 0 then ColourNote("yellow", "", "[CDT] Unknown field: " .. table.concat(bad, ", ")) end
+         ColourNote("yellow", "", "[CDT] Usage: cdt events periodic " .. what .. " <field>[,<field>...]")
+         ColourNote("silver", "", "  Fields: " .. table.concat(PERIODIC_FIELD_ORDER, ", "))
+         return true
+      end
+      if not next(set) then
+         ColourNote("yellow", "", "[CDT] That would leave no fields; keeping " .. PeriodicFieldsText(PeriodicFields()) .. ".")
+         return true
+      end
+      e.fields = PeriodicFieldsText(set)
+      state_save()
+      EchoLocal("@D[@wEvent @Wperiodic@w shows @Y" .. e.fields .. "@D]")
+      return true
+   end
+   if what == "reset" and not words[3] then
+      e.fields = PERIODIC_DEFAULT_FIELDS
+      state_save()
+      EchoLocal("@D[@wEvent @Wperiodic@w shows @Y" .. e.fields .. "@D]")
+      return true
+   end
+   return false
+end
+
 function CheckDayWrapup()
    local today = EasternPeriodStart("day", os.time())
    local last = tonumber(state.wrapup_day)
@@ -10744,6 +11292,7 @@ function OnDBFlush(name)
    GQCheckTimeout()
    FlushTakenBuffer()
    CheckDayWrapup()
+   CheckPeriodicReport()
    NoteWorthCredits()
    ExpireWorthCredits()
    SweepFights(false)
@@ -11413,7 +11962,7 @@ local dmg_meter = {
    detail_player = nil,
    detail_sort = "dmg",
    minimalist = false,
-   heal_est = false,         -- Healing tab: include estimated heals on others
+   heal_est = true,          -- Healing tab: include estimated heals on others
    scroll_group = 0,
    scroll_detail = 0,
    tracking = false,
@@ -12112,23 +12661,26 @@ function DmgMeterHealSplit(player)
 end
 
 -- The detail view's rows by Healing, biggest first, empty ones left out. A groupmate:
--- on self, on leader, on others - you (on leader - you when you lead), on others -
--- not you. Your row: on self, on leader, on others.
+-- on self, on leader, on me (listed, as 0, when they healed but not you), on
+-- others. Your row: on self, on leader, on others.
 function DmgMeterHealRows(player)
    local s = DmgMeterHealSplit(player)
-   local you_lead = group_leader and group_leader:lower() == (state.current.name or ""):lower()
    local list
    if player.is_self then
       list = {{"on self", s.self}, {"on leader", s.leader}, {"on others", s.others}}
    else
-      list = {{"on self", s.self}, {"on leader", s.leader}, {you_lead and "on leader - you" or "on others - you", s.you},
-         {"on others - not you", s.others}}
+      list = {{"on self", s.self}, {"on leader", s.leader}, {"on me", s.you},
+         {"on others", s.others}}
    end
    local rows = {}
    for _, l in ipairs(list) do
       if l[2].hp > 0 or l[2].casts > 0 then
          rows[#rows + 1] = {name = l[1], heal = l[2].hp, casts = l[2].casts, est = l[2].est}
       end
+   end
+   -- on me is always there for a groupmate who healed at all: 0 when none were on you.
+   if not player.is_self and #rows > 0 and not (s.you.hp > 0 or s.you.casts > 0) then
+      rows[#rows + 1] = {name = "on me", heal = 0, casts = 0, est = false}
    end
    table.sort(rows, function(a, b) return (a.heal or 0) > (b.heal or 0) end)
    return rows
@@ -13540,6 +14092,7 @@ function DmgMeterSaveSettings()
    dm.w, dm.h = dmg_meter.w, dmg_meter.h
    dm.minimalist = dmg_meter.minimalist
    dm.heal_est = dmg_meter.heal_est
+   dm.heal_est_v = 1
    dm.tab, dm.sort, dm.detail_sort = dmg_meter.tab, dmg_meter.sort, dmg_meter.detail_sort
 end
 
@@ -13549,7 +14102,9 @@ function DmgMeterLoadSettings()
    if tonumber(dm.w) then dmg_meter.w = math.max(dmg_meter.min_w, math.floor(tonumber(dm.w))) end
    if tonumber(dm.h) then dmg_meter.h = math.max(dmg_meter.min_h, math.floor(tonumber(dm.h))) end
    if dm.minimalist ~= nil then dmg_meter.minimalist = dm.minimalist and true or false end
-   dmg_meter.heal_est = dm.heal_est and true or false
+   -- On by default (4.7.8); a copy saved before that, or never set, is turned on once.
+   if dm.heal_est_v == 1 and dm.heal_est ~= nil then dmg_meter.heal_est = dm.heal_est and true or false
+   else dmg_meter.heal_est = true end
    if dm.tab == "group" or dm.tab == "detail" then dmg_meter.tab = dm.tab end
    dmg_meter.sort = DmgMeterValidSort(dm.sort or dmg_meter.sort, DMG_SORT_MODES)
    dmg_meter.detail_sort = DmgMeterValidSort(dm.detail_sort or dmg_meter.detail_sort, DMG_DETAIL_SORTS)
@@ -14848,10 +15403,12 @@ local HELP_TOPICS = {
          {"white", " Scopes"},
          {"silver", "   all        everything recorded (the default for a type)"},
          {"silver", "   session    since you logged in or reloaded the plugin"},
+         {"silver", "   hour       since the hour began (14:00), your timezone"},
          {"silver", "   day        since midnight, your timezone (cdt config timezone)"},
          {"silver", "   week       since 00:00 on your week start day (cdt config weeklystart)"},
          {"silver", "   month      since the 1st, your timezone"},
          {"silver", "   year       since January 1st, your timezone"},
+         {"silver", "   aardhour   Aardwolf's hour: since the hour began, US Eastern"},
          {"silver", "   aardday    Aardwolf's day: since midnight US Eastern"},
          {"silver", "   aardweek   Aardwolf's week: since Monday 00:00 US Eastern"},
          {"silver", "   aardmonth  Aardwolf's month: since the 1st, US Eastern"},
@@ -14865,7 +15422,9 @@ local HELP_TOPICS = {
          {"silver", "   cdt gains report qp 7day          the last 7 days"},
          {"silver", "   cdt gains report 12 month         the overview, month by month"},
          {"silver", "   cdt gains report xp 10aardweek    Aardwolf's weeks"},
-         {"silver", "   Works with day, week, month, year and their aard versions, up to 60."},
+         {"silver", "   cdt gains report xp 12aardhour    XP each hour, Aardwolf's clock"},
+         {"silver", "   Works with hour, day, week, month, year and their aard versions, up"},
+         {"silver", "   to 60."},
          {"silver", "   The newest row is marked *: it is still running. A channel at the end"},
          {"silver", "   sends the total for the whole span as one line."},
          {"silver", "   The Average row counts only finished days (weeks...) you played at"},
@@ -15008,6 +15567,28 @@ local HELP_TOPICS = {
          {"silver", "   e.g. cdt gains history qp, cdt gains history quest 25"},
       },
    },
+   epicmode = {
+      title = "cdt epicmode",
+      lines = {
+         {"white", " Epic Mode"},
+         {"silver", "   Epics are huge groups where everyone keeps the group channel quiet so"},
+         {"silver", "   the leader's orders can be read. Epic mode sends every event that goes"},
+         {"silver", "   to the group channel (gt, gtell or any short form) to another channel"},
+         {"silver", "   instead: spouse unless you choose one."},
+         {"white", ""},
+         {"silver", "   cdt epicmode                : Toggle epic mode"},
+         {"silver", "   cdt epicmode on             : Divert group channel events"},
+         {"silver", "   cdt epicmode off            : Put them back on the channel you set"},
+         {"silver", "   cdt epicmode status         : Show it, and which events it moves"},
+         {"silver", "   cdt epicmode channel <ch>   : Where they go: spouse, echo (local only),"},
+         {"silver", "                                 ct, ft, or one you added. Not the group."},
+         {"white", ""},
+         {"silver", "   Your cdt events channels are never changed, so off puts everything back"},
+         {"silver", "   exactly. It stays on across reloads and says so at login. Reports you"},
+         {"silver", "   ask for (cdt gains report ... gt) and cdt listen replies go where you"},
+         {"silver", "   send them."},
+      },
+   },
    events = {
       title = "cdt events",
       lines = {
@@ -15031,6 +15612,10 @@ local HELP_TOPICS = {
          {"silver", "   cdt events <event> channel <ch>  : Send it to <ch>; echo = local only"},
          {"silver", "   cdt events level <option>        : Choose the level number (below)"},
          {"silver", "   cdt events powerup <option>      : Choose the powerup number (below)"},
+         {"silver", "   cdt events periodic every <n>    : How often the periodic line comes"},
+         {"silver", "   cdt events periodic show <fields>: Add fields to it, e.g. show qp,gold"},
+         {"silver", "   cdt events periodic hide <fields>: Take fields out of it"},
+         {"silver", "   cdt events periodic reset        : Back to the default fields"},
          {"silver", "   e.g. cdt events quest channel gt   cdt events double off"},
          {"silver", "        cdt events powerup aarddaily  cdt events level total"},
          {"silver", "   Turning an event off only hides its line: the data is still recorded."},
@@ -15051,6 +15636,15 @@ local HELP_TOPICS = {
          {"silver", "              Eastern). Offline then, it comes when you next play: a"},
          {"silver", "              line for each day you played since, up to 3, from the"},
          {"silver", "              last week. A day with nothing in it is skipped."},
+         {"silver", "   periodic   your gains every hour, on the clock: [Hourly 14:00-15:00]"},
+         {"silver", "              | 4.2m xp | 12 pup | 312qp | ... Or every 5, 10, 15, 20 or"},
+         {"silver", "              30 minutes, or 2, 3, 4, 6, 8 or 12 hours: lengths that fit"},
+         {"silver", "              the clock, on Aardwolf's time (US Eastern, 24-hour) from"},
+         {"silver", "              midnight. Off until you turn it on (hourly also works)."},
+         {"silver", "              Fields: xp double lvl pup qp gold tp trains kills quests"},
+         {"silver", "              cps gqs bloot; default xp,lvl,pup,qp,gold,kills. lvl and"},
+         {"silver", "              pup are left out at 0. Time played shows when it was less"},
+         {"silver", "              than the whole span. Missed spans: up to 3 next time."},
          {"white", ""},
          {"white", " Powerup Number"},
          {"silver", "   cdt events powerup <option>. Each option labels itself in the line."},
@@ -15531,6 +16125,7 @@ function CmdHelp(name, line, wildcards)
    ColourNote("yellow", "", " Output Control")
    ColourNote("cyan", "", "   cdt listen              ", "dimgray", "", ": ", "silver", "", "Toggle channel query listener")
    ColourNote("cyan", "", "   cdt events              ", "dimgray", "", ": ", "silver", "", "Automatic reports: on/off, channel, numbering")
+   ColourNote("cyan", "", "   cdt epicmode            ", "dimgray", "", ": ", "silver", "", "Epic mode: group channel reports go elsewhere")
    ColourNote("cyan", "", "   cdt gag                 ", "dimgray", "", ": ", "silver", "", "Toggle line suppression")
    ColourNote("cyan", "", "   cdt heal                ", "dimgray", "", ": ", "silver", "", "Heals: yours, on you, groupmates'")
    ColourNote("yellow", "", " Data Management")
@@ -16494,6 +17089,7 @@ function ArchiveRehydrate(target)
       ColourNote("red", "", "[CDT] Rehydrate failed and was undone: " .. tostring(err))
       return
    end
+   RepairHealRecords(true)   -- archived heal rows can be from before 4.4.1's fix
    ColourNote("cyan", "", string.format("[CDT] Brought back %s records.", comma_value(restored)))
    ColourNote("dimgray", "", "  From " .. (file:match("[^\\/]+$") or file))
    ColourNote("dimgray", "", "  Records already in the database were skipped. The archive file is kept.")
@@ -17347,7 +17943,7 @@ function OptimizerCandidates(subclass)
       local pc = INSTINCT_PCT_CURVES[skill]
       local ac = INSTINCT_ATTACK_CURVES[skill]
       if not pc and not ac then return end
-      if pc and pc.label ~= "melee dmg" and pc.label ~= "spell dmg" then return end
+      if pc and pc.label ~= "melee dmg" and pc.label ~= "spell dmg" and pc.label ~= "skill dmg" then return end
       out[skill] = true
    end
    for _, s in ipairs(UNIVERSAL_INSTINCTS) do consider(s) end
@@ -19155,6 +19751,39 @@ function PlayerRecentDay(pname, where)
 end
 
 -- Their hits on you, from damage_taken: any player, grouped with you or not. nil if none.
+-- cdt dmg player looks a name up with COLLATE NOCASE. The older indexes are on the
+-- plain column, which SQLite won't use for a NOCASE match, and damage_taken had none on
+-- attacker at all, so every lookup read whole tables and froze the client. These are
+-- built the first time cdt dmg player runs (not at load, so loading stays fast), once.
+PLAYER_LOOKUP_INDEXES = {
+   {"idx_pprof_player_nc", "player_profiles", "player COLLATE NOCASE"},
+   {"idx_pattack_player_nc", "player_attack_stats", "player COLLATE NOCASE"},
+   {"idx_dtaken_attacker_nc", "damage_taken", "is_self, attacker COLLATE NOCASE"},
+   {"idx_heal_log_healer_nc", "heal_log", "self, healer COLLATE NOCASE"},
+}
+player_indexes_ready = false
+function EnsurePlayerLookupIndexes()
+   if player_indexes_ready or not db then return end
+   local started = os.time()
+   local told = false
+   for _, ix in ipairs(PLAYER_LOOKUP_INDEXES) do
+      local name, tbl, cols = ix[1], ix[2], ix[3]
+      if DbTableExists("main", tbl) and not db_query_one(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = " .. fixsql(name)) then
+         if not told then
+            told = true
+            ColourNote("silver", "", "[CDT] Building a one-time index for player lookups (a few seconds)...")
+         end
+         db_exec(string.format("CREATE INDEX IF NOT EXISTS %s ON %s(%s);", name, tbl, cols))
+      end
+   end
+   if told then
+      ColourNote("silver", "", string.format("[CDT] Index built in %d second%s.", os.time() - started,
+         os.time() - started == 1 and "" or "s"))
+   end
+   player_indexes_ready = true
+end
+
 function PlayerHitsOnYou(pname, where)
    if not DbTableExists("main", "damage_taken") then return nil end
    FlushTakenBuffer()
@@ -19165,8 +19794,8 @@ function PlayerHitsOnYou(pname, where)
    return t
 end
 
-function PlayerDamageToYou(pname, where)
-   local t = PlayerHitsOnYou(pname, where)
+function PlayerDamageToYou(pname, where, known)
+   local t = known or PlayerHitsOnYou(pname, where)
    if not t then return end
    local total, hits = tonumber(t.d) or 0, tonumber(t.h) or 0
    local function row(label, value, color)
@@ -19223,6 +19852,7 @@ function CmdDmgPlayer(name, line, wildcards)
       ColourNote("yellow", "", "[CDT] Usage: cdt dmg player <name>")
       return
    end
+   EnsurePlayerLookupIndexes()
    local profile = db_query_one(string.format(
       "SELECT player, SUM(total_damage) AS total_damage, SUM(combat_secs) AS combat_secs, " ..
       "SUM(melee_damage) AS melee_damage, SUM(spell_damage) AS spell_damage, " ..
@@ -19234,13 +19864,14 @@ function CmdDmgPlayer(name, line, wildcards)
       -- tracked as one, but their heals and their hits on you are still worth showing.
       local healed = DbTableExists("main", "heal_log") and db_query_one(string.format(
          "SELECT COUNT(*) AS n FROM heal_log WHERE self = 0 AND healer = %s COLLATE NOCASE" .. f.sql, fixsql(pname)))
-      if (healed and (tonumber(healed.n) or 0) > 0) or PlayerHitsOnYou(pname, f.sql) then
+      local hits_on_you = PlayerHitsOnYou(pname, f.sql)
+      if (healed and (tonumber(healed.n) or 0) > 0) or hits_on_you then
          ColourNote("orange", "", string.rep("-", 80))
          ColourNote("gold", "", " Player Scouting: " .. pname)
          ColourNote("orange", "", string.rep("-", 80))
          ColourNote("dimgray", "", " No damage recorded as a groupmate" .. (f.active and " for that filter." or "."))
          PlayerHealsOnYou(pname, f.sql)
-         PlayerDamageToYou(pname, f.sql)
+         PlayerDamageToYou(pname, f.sql, hits_on_you)
          ColourNote("orange", "", string.rep("-", 80))
          DmgFilterNote(f)
          return
@@ -19738,13 +20369,28 @@ end
 
 -- Global: the optimizer helpers are defined earlier in the file and index this
 -- directly, which would resolve to nil if it were a local.
+-- Each curve: the % gained at 200 instinct (max200), reached along pts / (half + pts),
+-- scaled so 200 gives exactly max200 (half is 130 unless given). The numbers are fitted
+-- to the community instinct testing sheet (every skill tested at 0-200 instinct in steps
+-- of 10, all stats at 600, the skill at 100%): damage per hit for spells, damage per use
+-- for spiral and hammering blow, damage taken for sanctuary (at 600 wis, base 47%).
+-- Untested here and kept as they were: scorpion strike, protection good/evil, and the
+-- spells without a tab of their own (eruption, miasma, air skewer, ice daggers,
+-- earthen hammer: 40).
 INSTINCT_PCT_CURVES = {
-   ["sanctuary"]       = {max200 = 45,    label = "mitigation", base_pct = true},
-   ["enhanced damage"] = {max200 = 11,    label = "melee dmg"},
+   ["sanctuary"]       = {max200 = 43.0,  half = 190, label = "mitigation", base_pct = true},
+   ["enhanced damage"] = {max200 = 5.4,   label = "melee dmg"},
    ["scorpion strike"]  = {max200 = 8.69,  label = "melee dmg"},
    ["protection good"]    = {max200 = 37.88, label = "mitigation"},
    ["protection evil"]    = {max200 = 37.88, label = "mitigation"},
    ["incomplete healing"] = {max200 = 48.47, label = "healing", base_heal = 3400},
+   -- physical attack skills: damage per use (more hits, and for hammering blow more per hit)
+   ["spiral"]          = {max200 = 27.7,  half = 75, label = "skill dmg"},
+   ["hammering blow"]  = {max200 = 66.6,  half = 70, label = "skill dmg"},
+   -- on top of what the skill gives with no instinct (20% for both); shown in cdt instinct
+   -- benefit, but kept out of damage estimates: which attacks they apply to isn't mapped
+   ["elemental focus"]  = {max200 = 23.1,  half = 330, label = "focus dmg/hit"},
+   ["power projection"] = {max200 = 18.1,  half = 140, label = "hits/use"},
 }
 
 local SANCT_WIS_TABLE = {
@@ -19782,8 +20428,17 @@ local INSTINCT_ATTACK_SPELLS = {
    ["void sermon"] = true, ["necrocide"] = true,
 }
 
+-- Measured spell curves (damage per hit); the rest of INSTINCT_ATTACK_SPELLS keep 40.
+local INSTINCT_SPELL_FITS = {
+   ["immolate"] = {29.7}, ["spear of odin"] = {29.7}, ["desolation"] = {31.1},
+   ["heavenly balance"] = {32.1}, ["apocalypse"] = {34.2}, ["voice of god"] = {33.2},
+   ["void sermon"] = {33.5}, ["necrocide"] = {31.4}, ["gaias fury"] = {44.0, 90},
+   ["test of faith"] = {42.1, 645}, ["gaias revenge"] = {44.8, 435},
+}
+
 for spell in pairs(INSTINCT_ATTACK_SPELLS) do
-   INSTINCT_PCT_CURVES[spell] = {max200 = 40, label = "spell dmg"}
+   local fit = INSTINCT_SPELL_FITS[spell]
+   INSTINCT_PCT_CURVES[spell] = {max200 = fit and fit[1] or 40, half = fit and fit[2] or nil, label = "spell dmg"}
 end
 
 -- Instincts deliberately left out of every damage calculation, each with the
@@ -19793,8 +20448,6 @@ end
 -- Excluding them loudly beats scoring them at zero silently, which would make
 -- an optimizer recommend against them with false confidence.
 INSTINCT_UNKNOWN_CURVE = {
-   ["hammering blow"] = "physical attack skill, curve not verified",
-   ["spiral"]         = "physical attack skill, curve not verified",
    ["charge"]         = "physical attack skill, curve not verified",
    ["toxic cloud"]    = "curve not verified, damage verb unmapped",
 }
@@ -19862,8 +20515,8 @@ function InstinctPctEstimate(skill_name, pts)
    if pts <= 0 then return nil end
    local curve = INSTINCT_PCT_CURVES[skill_name:lower()]
    if not curve then return nil end
-   local scale = 1.65 * curve.max200
-   return curve, pts / (130 + pts) * scale
+   local half = curve.half or 130
+   return curve, pts / (half + pts) * (half + 200) / 200 * curve.max200
 end
 
 -- Global (not local): referenced by the projection helpers defined earlier in
@@ -20241,7 +20894,8 @@ function CmdInstinctProject(rest)
       delta_dmg = math.floor(avg_dmg_per_hit * total_hits * extra_ratio)
       detail = string.format("extra swing ratio: %.4f -> %.4f (+%.4f)", cur_extra, new_extra, extra_ratio)
 
-   elseif INSTINCT_PCT_CURVES[skill] and INSTINCT_PCT_CURVES[skill].label == "spell dmg" then
+   elseif INSTINCT_PCT_CURVES[skill] and (INSTINCT_PCT_CURVES[skill].label == "spell dmg"
+         or INSTINCT_PCT_CURVES[skill].label == "skill dmg") then
       local spell_dmg = 0
       local verb_found = nil
       local spell_rows = {}
@@ -23288,14 +23942,16 @@ REPORT_TYPE_ALIASES = {pup = "powerup", pups = "powerup", powerups = "powerup", 
    trivia = "tp", train = "trains"}
 -- Where TP and trains not tied to a quest, campaign, GQ or level came from.
 EARNING_SOURCE_NAMES = {trivia_mob = "trivia mob kills", other = "other (unexplained gains)"}
-REPORT_SCOPE_ORDER = {"all", "session", "day", "week", "month", "year", "aardday", "aardweek", "aardmonth", "aardyear"}
+REPORT_SCOPE_ORDER = {"all", "session", "hour", "day", "week", "month", "year", "aardhour", "aardday", "aardweek", "aardmonth", "aardyear"}
 REPORT_SCOPES = {
    all       = {label = "All time",     line = "all time"},
    session   = {label = "This session", line = "this session"},
+   hour      = {label = "This hour",    line = "this hour",  clock = "local", period = "hour"},
    day       = {label = "Today",        line = "today",      clock = "local", period = "day"},
    week      = {label = "This week",    line = "this week",  clock = "local", period = "week"},
    month     = {label = "This month",   line = "this month", clock = "local", period = "month"},
    year      = {label = "This year",    line = "this year",  clock = "local", period = "year"},
+   aardhour  = {label = "Aardwolf hour",  line = "aard hour",  clock = "aard", period = "hour"},
    aardday   = {label = "Aardwolf day",   line = "aard day",   clock = "aard", period = "day"},
    aardweek  = {label = "Aardwolf week",  line = "aard week",  clock = "aard", period = "week"},
    aardmonth = {label = "Aardwolf month", line = "aard month", clock = "aard", period = "month"},
@@ -23344,7 +24000,7 @@ function ParseReportScope(words, i)
    end
    if not REPORT_SCOPES[key] then return nil end
    if not REPORT_SCOPES[key].period then
-      return nil, "Only day, week, month, year and the aard ones take a number, not " .. key .. "."
+      return nil, "Only hour, day, week, month, year (and aard) take a number, not " .. key .. "."
    end
    if count < 1 or count > REPORT_MAX_PERIODS then
       return nil, string.format("Between 1 and %d %ss at a time.", REPORT_MAX_PERIODS, REPORT_SCOPES[key].period)
@@ -23836,6 +24492,7 @@ end
 -- most recent finished periods instead.
 -- =============================================================================
 COMPARE_NAMES = {
+   hour = {"This hour", "Last hour", "Last hour", "Hour before"},
    day = {"Today", "Yesterday", "Yesterday", "Day before"},
    week = {"This week", "Last week", "Last week", "Week before"},
    month = {"This month", "Last month", "Last month", "Month before"},
@@ -23868,8 +24525,8 @@ function CmdCompare(name, line, wildcards)
    local key = REPORT_SCOPE_ALIASES[words[1] or "week"] or words[1] or "week"
    local info = REPORT_SCOPES[key]
    if not info or not info.period or words[2] then
-      ColourNote("yellow", "", "[CDT] Usage: cdt gains compare <day|week|month|year> [full]")
-      ColourNote("dimgray", "", "  aardday, aardweek, aardmonth and aardyear work too.")
+      ColourNote("yellow", "", "[CDT] Usage: cdt gains compare <hour|day|week|month|year> [full]")
+      ColourNote("dimgray", "", "  aardhour, aardday, aardweek, aardmonth and aardyear work too.")
       ColourNote("dimgray", "", "  Without full: this one so far against the last one up to the same point.")
       ColourNote("dimgray", "", "  With full: the last finished one against the one before it.")
       return
@@ -23968,8 +24625,8 @@ end
 
 function ReportScopeHint()
    ColourNote("orange", "", string.rep("-", REPORT_W))
-   ColourNote("dimgray", "", " Scopes: all session day week month year aardday aardweek aardmonth aardyear")
-   ColourNote("dimgray", "", " A number first lists that many as a table: 7day, 12 month, 10aardweek")
+   ColourNote("dimgray", "", " Scopes: all session hour day week month year, and aard ones (aardday ...)")
+   ColourNote("dimgray", "", " A number first lists that many as a table: 7day, 12aardhour, 10aardweek")
 end
 
 -- ------------------------------------------------------------------ period tables
@@ -23988,9 +24645,9 @@ function ScopePeriods(key, count)
    return out
 end
 
--- What a row is called: "Mon 09/21", "wk 09/15", "Sep 2026", "2026".
+-- What a row is called: "Mon 14:00", "Mon 09/21", "wk 09/15", "Sep 2026", "2026".
 function PeriodRowLabel(info, start)
-   local fmt = ({day = "%a %m/%d", week = "wk %m/%d", month = "%b %Y", year = "%Y"})[info.period]
+   local fmt = ({hour = "%a %H:%M", day = "%a %m/%d", week = "wk %m/%d", month = "%b %Y", year = "%Y"})[info.period]
    if info.clock == "aard" then
       return os.date("!" .. DateFmt(fmt), start + EasternOffsetHours(start) * 3600)
    end
@@ -24107,7 +24764,7 @@ PERIOD_RATE_COLS = {["XP/kill"] = true, ["XP/hr"] = true, ["Gold/hr"] = true, ["
 -- Which column decides the best row: the headline figure, or QP where the first
 -- column is only a count.
 PERIOD_BEST_COL = {quest = 3, cp = 3, gq = 4}
-PERIOD_NAMES = {day = "day", week = "week", month = "month", year = "year"}
+PERIOD_NAMES = {hour = "hour", day = "day", week = "week", month = "month", year = "year"}
 
 -- cdt gains report [type] <n><scope>: one row per period, the total underneath.
 function ReportPeriodTable(kind, key, count, channel)
@@ -24838,10 +25495,12 @@ function ReportUsage()
    for _, row in ipairs({
          {"all", "everything recorded, plus the period tables"},
          {"session", "since you logged in or reloaded"},
+         {"hour", "since the hour began (14:00), your timezone"},
          {"day", "since midnight, your timezone"},
          {"week", "since 00:00 on your week start day (" .. ws:sub(1, 1):upper() .. ws:sub(2) .. ")"},
          {"month", "since the 1st"},
          {"year", "since January 1st"},
+         {"aardhour", "Aardwolf's hour (US Eastern)"},
          {"aardday", "Aardwolf's day, from midnight US Eastern"},
          {"aardweek", "Aardwolf's week, from Monday 00:00 US Eastern"},
          {"aardmonth", "Aardwolf's month (US Eastern)"},
@@ -24852,6 +25511,7 @@ function ReportUsage()
    ColourNote("dimgray", "", " e.g.", "lime", "", " cdt gains report qp          cdt gains report qp week")
    ColourNote("lime", "", "      cdt gains report all         cdt gains report day gt")
    ColourNote("lime", "", "      cdt gains report qp 7day     cdt gains report 12 month")
+   ColourNote("lime", "", "      cdt gains report xp 12aardhour")
    ColourNote("lime", "", "      cdt gains report bloot aardmonth gt")
    ColourNote("dimgray", "", " cdt help report explains every report in full.")
    ColourNote("orange", "", string.rep("-", REPORT_W))
@@ -24895,7 +25555,8 @@ function CmdReport(name, line, wildcards)
    if not scope_key then
       ColourNote("yellow", "", "[CDT] Unknown report or scope: " .. words[1])
       ColourNote("silver", "", "  Types: xp, gold, qp, quest, cp, gq, level, powerup, bloot, tp, trains")
-      ColourNote("silver", "", "  Scopes: " .. table.concat(REPORT_SCOPE_ORDER, " "))
+      ColourNote("silver", "", "  Scopes: all session hour day week month year")
+      ColourNote("silver", "", "          aardhour aardday aardweek aardmonth aardyear")
       ColourNote("dimgray", "", "  cdt gains report shows how to use it.")
       return
    end
@@ -25101,7 +25762,8 @@ function ShowEvents()
       ColourNote("white", "", string.format(" %-10s ", evt),
          on and "lime" or "red", "", string.format("%-4s ", on and "on" or "off"),
          "cyan", "", string.format("%-10s ", EventChannel(evt)),
-         "yellow", "", string.format("%-10s ", EVENT_COUNTS[evt] and (e.count or "remort") or "-"),
+         "yellow", "", string.format("%-10s ", EVENT_COUNTS[evt] and (e.count or "remort")
+            or evt == "periodic" and PeriodicMinsText(PeriodicMins()) or "-"),
          "silver", "", EVENT_INFO[evt])
    end
    ColourNote("orange", "", string.rep("-", W))
@@ -25109,6 +25771,10 @@ function ShowEvents()
    ColourNote("cyan", "", " cdt events <event> channel <ch> ", "dimgray", "", ": ", "silver", "", "echo (local), gt, ct, ft, spouse")
    ColourNote("cyan", "", " cdt events level <number>       ", "dimgray", "", ": ", "silver", "", "remort, total, (aard)daily, (aard)weekly")
    ColourNote("cyan", "", " cdt events powerup <number>     ", "dimgray", "", ": ", "silver", "", "remort, lifetime, (aard)daily, (aard)weekly")
+   ColourNote("cyan", "", " cdt events periodic every <n>   ", "dimgray", "", ": ", "silver", "", "5-30 min or 1-12h; show|hide <fields>, reset")
+   if config.epic then
+      ColourNote("yellow", "", " Epic mode is ON: group channel events go to " .. EpicChannel() .. " (cdt epicmode off)")
+   end
    ColourNote("silver", "", " Channel command echo: ", config.gag_channel_echo and "lime" or "red", "",
       config.gag_channel_echo and "hidden" or "shown", "gray", "", "  (cdt config gag_channel_echo)")
    ColourNote("dimgray", "", " See 'cdt help events'.")
@@ -25122,6 +25788,7 @@ function CmdEvents(name, line, wildcards)
    local evt = words[1]:lower()
    if evt == "pup" or evt == "powerups" then evt = "powerup" end
    if evt == "levels" then evt = "level" end
+   if evt == "hourly" then evt = "periodic" end
    if not EVENT_INFO[evt] then
       ColourNote("yellow", "", "[CDT] Unknown event: " .. words[1])
       ColourNote("silver", "", "  Events: " .. table.concat(EVENT_ORDER, ", "))
@@ -25142,8 +25809,20 @@ function CmdEvents(name, line, wildcards)
             ColourNote("silver", "", string.format("     %-10s ", mode), "gray", "", counts[mode])
          end
       end
+      if evt == "periodic" then
+         local set = PeriodicFields()
+         ColourNote("silver", "", "   every:   ", "yellow", "", PeriodicMinsText(PeriodicMins()),
+            "gray", "", "  (every " .. PeriodicChoicesText() .. ")")
+         ColourNote("silver", "", "   fields:  ", "yellow", "", PeriodicFieldsText(set),
+            "gray", "", "  (show|hide <field>[,<field>...], reset)")
+         for _, f in ipairs(PERIODIC_FIELD_ORDER) do
+            ColourNote(set[f] and "lime" or "silver", "", string.format("     %-8s ", f), "gray", "", PERIODIC_FIELD_INFO[f])
+         end
+      end
       return
    end
+
+   if evt == "periodic" and CmdEventsPeriodic(words) then return end
 
    if what == "on" or what == "off" then
       e.on = what == "on"
@@ -25176,7 +25855,8 @@ function CmdEvents(name, line, wildcards)
    end
 
    ColourNote("yellow", "", "[CDT] Usage: cdt events " .. evt .. " on|off | channel <channel>" ..
-      (counts and (" | " .. table.concat(counts.order, "|")) or ""))
+      (counts and (" | " .. table.concat(counts.order, "|")) or "") ..
+      (evt == "periodic" and " | every <interval> | show|hide <fields> | reset" or ""))
 end
 
 -- Subclass, race and combo performance in two tables that fit 80 columns: powerups
@@ -27936,6 +28616,86 @@ end
 
 -- The change history, newest first: {version, db, title, {{heading, {bullets}}, ...}}.
 CHANGELOG = {
+   {version = "4.8.3", db = 43, title = "A typo no longer flips a listen channel", sections = {
+      {"Fixed", {
+         "cdt listen <channel> followed by a word that isn't on or off (cdt listen gtell of) switched the channel over instead of refusing. Now nothing changes and you see the usage. cdt listen <channel> on its own still toggles.",
+         "cdt listen allow, remove, clanallow and clanremove took the first word and silently dropped any others (cdt listen allow bob smith allowed bob). Now they take one name, and with more than one nothing changes.",
+      }},
+   }},
+   {version = "4.8.2", db = 43, title = "Epic mode", sections = {
+      {"New", {
+         "cdt epicmode [on|off] (no word toggles): for epics, the huge groups where the group channel has to stay quiet for the leader. While it is on, every automatic report that goes to the group channel (gt, gtell or a short form such as gte) goes to spouse instead. Turn it off and they go back to the channel you set: your cdt events channels are never changed. It stays on across reloads and says so at login.",
+         "cdt epicmode channel <channel> picks where those reports go instead of spouse: echo (your screen only), ct, ft or a channel you added. The group channel itself can't be chosen. cdt epicmode status shows it. Reports you ask for and cdt listen replies go where you send them.",
+      }},
+   }},
+   {version = "4.8.1", db = 43, title = "cdt dmg player no longer freezes the client", sections = {
+      {"Fixed", {
+         "cdt dmg player <name> could freeze the game window for about half a minute on a big database: its player lookups ignored the indexes and read whole tables. The first time you run it now, CDT builds case-insensitive indexes on the player, attacker and healer columns (a few seconds, once, with a note), and later lookups use them. Your data is unchanged and the database version stays v43.",
+      }},
+   }},
+   {version = "4.7.9", db = 43, title = "The double command settles what double is running", sections = {
+      {"Changed", {
+         "When CDT sees a mud-wide double nothing announced, two kills in a row with a double XP bonus and no double running, or a quest paid double QP, it sends the game's own double command and goes by the answer: double XP starts with the time the game says is left, double QP is noted with its time left.",
+         "CDT also asks once when you log in or reload. The command gives the time left rounded to the minute, so after a reading CDT asked for, it asks once more at the next game tick, when the time left is exact to within a second, and takes the end from that. One more command per reading, never more.",
+         "'Double exp is not currently running.' and 'Double QP is not currently running.' end a double XP CDT thought was on and clear a double QP. After one, CDT doesn't ask again for that kind for 15 minutes. It asks at most every 20 seconds, and only while connected, since the command lags a little.",
+         "The birthday QP bonus line ('The gods reward you 37 bonus quest points to celebrate Aardwolf's 30th birthday!') asks too, so double QP is noted with its time left; if the game doesn't answer in 8 seconds it is noted as on.",
+      }},
+   }},
+   {version = "4.7.8", db = 43, title = "Healing tab shows everyone who heals", sections = {
+      {"Changed", {
+         "The damage meter's Healing tab now includes estimates by default (right-click the meter > Healing: Include Estimates). Before, a groupmate who healed themselves or others but not you was missing from the group list while the detail view showed their heals. It is turned on once for everyone; turn it off again in the same menu and it stays off.",
+         "A quest's 'The gods reward you 37 bonus quest points to celebrate Aardwolf's 30th birthday!' tells CDT double QP is running when it missed the start, and says so once.",
+         "The quest line shows any QP left over that nothing explains as +Nother (the birthday double QP bonus, for one). On a daily quest the blessing is its own +Ndaily and the rest +Nother, where before the two were added together as daily.",
+         "The detail view's heal rows for a groupmate read on self, on leader, on me and on others. on me, the heals on you, is listed for anyone who healed, as 0 when none were on you; before it was 'on others - you' and shown only when there were some. Reports already counted your heals under on others (or on leader when you lead), and still do.",
+      }},
+   }},
+   {version = "4.7.7", db = 43, title = "Faster load", sections = {
+      {"Fixed", {
+         "Every load (cdt reload, connecting, starting MUSHclient) went through all your heal records to put right names and half hours from before 4.4.1. Heals have been saved right since, so it now runs once more and marks the database done; later loads skip it. With a big database, or one on a network drive, a load pauses the client for less time.",
+         "cdt archive rehydrate still puts right any old heal records it brings back.",
+      }},
+   }},
+   {version = "4.7.6", db = 43, title = "Birthday double QP, the double command, hour tables", sections = {
+      {"Fixed", {
+         "Aardwolf's birthday doubles are announced alike for XP and QP: 'Global Echo: Happy 30th Birthday Aardwolf!!! Another hour of Double Quest Points to Celebrate!!'. 4.7.4 read the start of the line alone and took every one as double XP. CDT now reads which double it is, from the next line when the game wraps it there.",
+         "A double QP hour no longer starts double XP tracking or its auto session. CDT notes it instead: '[CDT] [DOUBLE QP STARTED (60 min)]' (the double event, so cdt events double channel gt sends it there). Double QP quests are counted from each quest, as before.",
+      }},
+      {"New", {
+         "Hours as a scope: cdt gains report xp 12aardhour lists XP for each of the last 12 hours on Aardwolf's clock, one row an hour, newest first; hour does the same on your timezone. The running hour is marked *, an hour you played part of shows its active time, the best is green and the Average row counts finished hours you played. Every type works (cdt gains report 24aardhour for the overview), and so do cdt gains report xp aardhour (this hour so far) and cdt gains compare aardhour.",
+         "CDT reads the game's double command. 'Double exp will expire in roughly 12 minutes.' starts double XP tracking if CDT missed the double (it began while you were offline), or sets its end if CDT's is more than 2 minutes off. 'Double quest points will expire in roughly 45 minutes.' notes double QP: '[CDT] [DOUBLE QP ON (45 min left)]'.",
+      }},
+   }},
+   {version = "4.7.5", db = 43, title = "Hourly gains report", sections = {
+      {"New", {
+         "cdt events periodic on: every hour, on the clock, one line with what that hour brought: '[CDT] [Hourly 14:00-15:00] | 4.2m xp | 12 pup | 312qp | 1.1mg | 840 kills'. Off until you turn it on.",
+         "cdt events periodic every <interval> sets how often: 5, 10, 15, 20 or 30 minutes, or 1, 2, 3, 4, 6, 8 or 12 hours (2h). Only lengths that fit the clock, on Aardwolf's time (US Eastern, 24-hour) from midnight, so every 30 gives 14:00-14:30, 14:30-15:00 and every 3h gives 12:00-15:00.",
+         "Choose what it shows with cdt events periodic show|hide <fields> (xp, double, lvl, pup, qp, gold, tp, trains, kills, quests, cps, gqs, bloot), or reset. Send it to a channel with cdt events periodic channel gt.",
+         "A span with nothing earned is skipped. Missed while offline, the latest 3 from the last day come next time.",
+      }},
+   }},
+   {version = "4.7.4", db = 43, title = "Aardwolf's birthday double XP", sections = {
+      {"New", {
+         "The birthday double ('Global Echo: Happy 30th Birthday Aardwolf!!! Another hour of ...') starts double XP tracking for an hour, with its own auto session. If a double is already running and ends later, it keeps that end.",
+         "Its kill bonus ('You receive 47 bonus experience points to celebrate Aardwolf's 30th birthday!') counts as double XP bonus, as other doubles' bonus lines do.",
+      }},
+   }},
+   {version = "4.7.3", db = 43, title = "The load line says when CDT was updated", sections = {
+      {"New", {
+         "After cdt reload (or any load), when the version is different from the one that loaded before, CDT says so under its loaded line: 'Updated from v4.7.2. What's new: cdt version 4.7.3.' Loading an older copy says that too. Reloading the same version shows only the loaded line, as before.",
+         "It starts from this version: the first load of 4.7.3 has nothing to compare with, so the line appears from the next update on.",
+      }},
+   }},
+   {version = "4.7.2", db = 43, title = "Instinct curves from measured data", sections = {
+      {"Fixes", {
+         "Instinct benefits now come from in-game testing: every skill measured from 0 to 200 instinct in steps of 10. cdt instinct benefit, cdt instinct project, the optimizer and the damage reports all use the new numbers.",
+         "Combat spells were all assumed to gain 40% damage at 200 instinct. Measured: immolate and spear of odin 29.7%, desolation 31.1%, necrocide 31.4%, heavenly balance 32.1%, voice of god 33.2%, void sermon 33.5%, apocalypse 34.2%, test of faith 42.1%, gaias fury 44.0%, gaias revenge 44.8%.",
+         "Enhanced damage gives about 5.4% at 200 instinct, not 11%. Sanctuary raises mitigation by 43% (was 45%). Incomplete healing was already right.",
+      }},
+      {"New", {
+         "Spiral (+27.7% damage per use at 200) and hammering blow (+66.6%) have measured curves, so they are no longer left out of damage estimates, projections and the optimizer.",
+         "cdt instinct benefit shows elemental focus (+23.1% damage per hit on top of the skill's own 20%) and power projection (+18.1% hits per use). They stay out of damage estimates for now.",
+      }},
+   }},
    {version = "4.7.1", db = 43, title = "cdt update install works", sections = {
       {"Fixes", {
          "If cdt update install says 'the download does not match its checksum', update by hand once: download cirrus_data_tracker.xml from github.com/aard-cirrus/cirrus-data-tracker, put it over your copy, type cdt reload. 4.5.0 to 4.7.0 all fail this way; from 4.7.1 on it works.",
@@ -28079,7 +28839,7 @@ CHANGELOG = {
       {"Improvements", {
          "The damage meter's heal reports are three: cdt dmg meter report healedme [ch] sends the heals that landed on you, exact (titled Heals on <your name>); healedall [ch] sends everyone's heals in the meter's count, each healer's total and casts, biggest first (titled Heals w/ estimates, ~ where estimated); healedgrp [ch] sends each healer's heals on self, on the leader and on others as three figures, self/leader/others (titled Group heals). The leader is whoever leads the group when it's sent. Each takes castsonly. The older names (heal, healing, healest) are gone, and so is cdt heal report group.",
          "customreport takes healedme and healedall as figures, e.g. cdt dmg meter customreport healedall+dps player Bob: Heals: ~9.5k on self (2 casts), ~14.3k on leader (3 casts), ~23.8k on others (5 casts) | Attacks (dps): .... report player adds the same heals after the attacks. The sections are labelled and come in the order asked for.",
-         "The damage meter's detail view by Healing splits a groupmate's heals by who they landed on: on self, on leader, on others - you and on others - not you (on leader - you when you lead); your own row, on self, on leader and on others. A cast's target is the biggest hp jump in the healer's room when their mana drops, as guessed since 4.4. Estimates show ~.",
+         "The damage meter's detail view by Healing splits a groupmate's heals by who they landed on: on self, on leader, on me (heals on you, exact; 0 if none) and on others; your own row, on self, on leader and on others. A cast's target is the biggest hp jump in the healer's room when their mana drops, as guessed since 4.4. Estimates show ~.",
          "cdt heal report's commands are named for what they show: healedme (who healed you; was players) and healedall (groupmates' healing, estimated from the group data; was group). The damage meter's count, each healer's heals on self, the leader and others, is cdt dmg meter report healedgrp (or cdt report healedgrp over cdt listen).",
          "cdt heal report sends one line to a channel, put last: your own heals; player <name>, their heals on self and on others; healedall, each groupmate's total healed and casts. Over the scope, all time by default. healedme stays on your screen. The tables on your screen are as before.",
          "Over cdt listen: cdt report healedme|healedall|healedgrp [castsonly], customreport with healedme and healedall, and cdt heal report player <name> (the meter's count, broken down by player healed: on you exactly, the rest by each cast's likely target, ~), on say, gtell and spouse. The cdt help reply lists them.",
@@ -28958,6 +29718,22 @@ function OnPluginInstall()
 
    ColourNote("cornflowerblue", "", "Cirrus Data Tracker v" .. PLUGIN_VERSION .. " loaded. Type ",
       "white", "", "cdt help", "cornflowerblue", "", ".")
+   LoadedVersionNote()
+end
+
+-- After a load, say so when the version differs from the one that loaded last (an update,
+-- or going back to an older copy), and where its notes are. The version is kept in its
+-- own plugin variable; a first load, or one after a version without it, says nothing.
+function LoadedVersionNote()
+   local prev = GetVariable("cdt_loaded_version")
+   SetVariable("cdt_loaded_version", PLUGIN_VERSION)
+   if not prev or prev == "" or prev == PLUGIN_VERSION then return end
+   if UpdateCompare(PLUGIN_VERSION, prev) == -1 then
+      ColourNote("cornflowerblue", "", "  This is an older version than the one loaded before (v" .. prev .. ").")
+      return
+   end
+   ColourNote("cornflowerblue", "", "  Updated from v" .. prev .. ". What's new: ",
+      "white", "", "cdt version " .. PLUGIN_VERSION, "cornflowerblue", "", ".")
 end
 
 function OnPluginConnect()

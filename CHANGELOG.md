@@ -2,6 +2,121 @@
 
 Newest first. The database version is shown for each release; an upgrade backs the database up first.
 
+## 4.8.3 - A typo no longer flips a listen channel
+
+Database version: 43
+
+### Fixed
+
+- cdt listen <channel> followed by a word that isn't on or off (cdt listen gtell of) switched the channel over instead of refusing. Now nothing changes and you see the usage. cdt listen <channel> on its own still toggles.
+- cdt listen allow, remove, clanallow and clanremove took the first word and silently dropped any others (cdt listen allow bob smith allowed bob). Now they take one name, and with more than one nothing changes.
+
+## 4.8.2 - Epic mode
+
+Database version: 43
+
+### New
+
+- cdt epicmode [on|off] (no word toggles): for epics, the huge groups where the group channel has to stay quiet for the leader. While it is on, every automatic report that goes to the group channel (gt, gtell or a short form such as gte) goes to spouse instead. Turn it off and they go back to the channel you set: your cdt events channels are never changed. It stays on across reloads and says so at login.
+- cdt epicmode channel <channel> picks where those reports go instead of spouse: echo (your screen only), ct, ft or a channel you added. The group channel itself can't be chosen. cdt epicmode status shows it. Reports you ask for and cdt listen replies go where you send them.
+
+## 4.8.1 - cdt dmg player no longer freezes the client
+
+Database version: 43
+
+### Fixed
+
+- cdt dmg player <name> could freeze the game window for about half a minute on a big database: its player lookups ignored the indexes and read whole tables. The first time you run it now, CDT builds case-insensitive indexes on the player, attacker and healer columns (a few seconds, once, with a note), and later lookups use them. Your data is unchanged and the database version stays v43.
+
+## 4.7.9 - The double command settles what double is running
+
+Database version: 43
+
+### Changed
+
+- When CDT sees a mud-wide double nothing announced, two kills in a row with a double XP bonus and no double running, or a quest paid double QP, it sends the game's own double command and goes by the answer: double XP starts with the time the game says is left, double QP is noted with its time left.
+- CDT also asks once when you log in or reload. The command gives the time left rounded to the minute, so after a reading CDT asked for, it asks once more at the next game tick, when the time left is exact to within a second, and takes the end from that. One more command per reading, never more.
+- 'Double exp is not currently running.' and 'Double QP is not currently running.' end a double XP CDT thought was on and clear a double QP. After one, CDT doesn't ask again for that kind for 15 minutes. It asks at most every 20 seconds, and only while connected, since the command lags a little.
+- The birthday QP bonus line ('The gods reward you 37 bonus quest points to celebrate Aardwolf's 30th birthday!') asks too, so double QP is noted with its time left; if the game doesn't answer in 8 seconds it is noted as on.
+
+## 4.7.8 - Healing tab shows everyone who heals
+
+Database version: 43
+
+### Changed
+
+- The damage meter's Healing tab now includes estimates by default (right-click the meter > Healing: Include Estimates). Before, a groupmate who healed themselves or others but not you was missing from the group list while the detail view showed their heals. It is turned on once for everyone; turn it off again in the same menu and it stays off.
+- A quest's 'The gods reward you 37 bonus quest points to celebrate Aardwolf's 30th birthday!' tells CDT double QP is running when it missed the start, and says so once.
+- The quest line shows any QP left over that nothing explains as +Nother (the birthday double QP bonus, for one). On a daily quest the blessing is its own +Ndaily and the rest +Nother, where before the two were added together as daily.
+- The detail view's heal rows for a groupmate read on self, on leader, on me and on others. on me, the heals on you, is listed for anyone who healed, as 0 when none were on you; before it was 'on others - you' and shown only when there were some. Reports already counted your heals under on others (or on leader when you lead), and still do.
+
+## 4.7.7 - Faster load
+
+Database version: 43
+
+### Fixed
+
+- Every load (cdt reload, connecting, starting MUSHclient) went through all your heal records to put right names and half hours from before 4.4.1. Heals have been saved right since, so it now runs once more and marks the database done; later loads skip it. With a big database, or one on a network drive, a load pauses the client for less time.
+- cdt archive rehydrate still puts right any old heal records it brings back.
+
+## 4.7.6 - Birthday double QP, the double command, hour tables
+
+Database version: 43
+
+### Fixed
+
+- Aardwolf's birthday doubles are announced alike for XP and QP: 'Global Echo: Happy 30th Birthday Aardwolf!!! Another hour of Double Quest Points to Celebrate!!'. 4.7.4 read the start of the line alone and took every one as double XP. CDT now reads which double it is, from the next line when the game wraps it there.
+- A double QP hour no longer starts double XP tracking or its auto session. CDT notes it instead: '[CDT] [DOUBLE QP STARTED (60 min)]' (the double event, so cdt events double channel gt sends it there). Double QP quests are counted from each quest, as before.
+
+### New
+
+- Hours as a scope: cdt gains report xp 12aardhour lists XP for each of the last 12 hours on Aardwolf's clock, one row an hour, newest first; hour does the same on your timezone. The running hour is marked *, an hour you played part of shows its active time, the best is green and the Average row counts finished hours you played. Every type works (cdt gains report 24aardhour for the overview), and so do cdt gains report xp aardhour (this hour so far) and cdt gains compare aardhour.
+- CDT reads the game's double command. 'Double exp will expire in roughly 12 minutes.' starts double XP tracking if CDT missed the double (it began while you were offline), or sets its end if CDT's is more than 2 minutes off. 'Double quest points will expire in roughly 45 minutes.' notes double QP: '[CDT] [DOUBLE QP ON (45 min left)]'.
+
+## 4.7.5 - Hourly gains report
+
+Database version: 43
+
+### New
+
+- cdt events periodic on: every hour, on the clock, one line with what that hour brought: '[CDT] [Hourly 14:00-15:00] | 4.2m xp | 12 pup | 312qp | 1.1mg | 840 kills'. Off until you turn it on.
+- cdt events periodic every <interval> sets how often: 5, 10, 15, 20 or 30 minutes, or 1, 2, 3, 4, 6, 8 or 12 hours (2h). Only lengths that fit the clock, on Aardwolf's time (US Eastern, 24-hour) from midnight, so every 30 gives 14:00-14:30, 14:30-15:00 and every 3h gives 12:00-15:00.
+- Choose what it shows with cdt events periodic show|hide <fields> (xp, double, lvl, pup, qp, gold, tp, trains, kills, quests, cps, gqs, bloot), or reset. Send it to a channel with cdt events periodic channel gt.
+- A span with nothing earned is skipped. Missed while offline, the latest 3 from the last day come next time.
+
+## 4.7.4 - Aardwolf's birthday double XP
+
+Database version: 43
+
+### New
+
+- The birthday double ('Global Echo: Happy 30th Birthday Aardwolf!!! Another hour of ...') starts double XP tracking for an hour, with its own auto session. If a double is already running and ends later, it keeps that end.
+- Its kill bonus ('You receive 47 bonus experience points to celebrate Aardwolf's 30th birthday!') counts as double XP bonus, as other doubles' bonus lines do.
+
+## 4.7.3 - The load line says when CDT was updated
+
+Database version: 43
+
+### New
+
+- After cdt reload (or any load), when the version is different from the one that loaded before, CDT says so under its loaded line: 'Updated from v4.7.2. What's new: cdt version 4.7.3.' Loading an older copy says that too. Reloading the same version shows only the loaded line, as before.
+- It starts from this version: the first load of 4.7.3 has nothing to compare with, so the line appears from the next update on.
+
+## 4.7.2 - Instinct curves from measured data
+
+Database version: 43
+
+### Fixes
+
+- Instinct benefits now come from in-game testing: every skill measured from 0 to 200 instinct in steps of 10. cdt instinct benefit, cdt instinct project, the optimizer and the damage reports all use the new numbers.
+- Combat spells were all assumed to gain 40% damage at 200 instinct. Measured: immolate and spear of odin 29.7%, desolation 31.1%, necrocide 31.4%, heavenly balance 32.1%, voice of god 33.2%, void sermon 33.5%, apocalypse 34.2%, test of faith 42.1%, gaias fury 44.0%, gaias revenge 44.8%.
+- Enhanced damage gives about 5.4% at 200 instinct, not 11%. Sanctuary raises mitigation by 43% (was 45%). Incomplete healing was already right.
+
+### New
+
+- Spiral (+27.7% damage per use at 200) and hammering blow (+66.6%) have measured curves, so they are no longer left out of damage estimates, projections and the optimizer.
+- cdt instinct benefit shows elemental focus (+23.1% damage per hit on top of the skill's own 20%) and power projection (+18.1% hits per use). They stay out of damage estimates for now.
+
 ## 4.7.1 - cdt update install works
 
 Database version: 43
@@ -205,7 +320,7 @@ Database version: 37
 
 - The damage meter's heal reports are three: cdt dmg meter report healedme [ch] sends the heals that landed on you, exact (titled Heals on <your name>); healedall [ch] sends everyone's heals in the meter's count, each healer's total and casts, biggest first (titled Heals w/ estimates, ~ where estimated); healedgrp [ch] sends each healer's heals on self, on the leader and on others as three figures, self/leader/others (titled Group heals). The leader is whoever leads the group when it's sent. Each takes castsonly. The older names (heal, healing, healest) are gone, and so is cdt heal report group.
 - customreport takes healedme and healedall as figures, e.g. cdt dmg meter customreport healedall+dps player Bob: Heals: ~9.5k on self (2 casts), ~14.3k on leader (3 casts), ~23.8k on others (5 casts) | Attacks (dps): .... report player adds the same heals after the attacks. The sections are labelled and come in the order asked for.
-- The damage meter's detail view by Healing splits a groupmate's heals by who they landed on: on self, on leader, on others - you and on others - not you (on leader - you when you lead); your own row, on self, on leader and on others. A cast's target is the biggest hp jump in the healer's room when their mana drops, as guessed since 4.4. Estimates show ~.
+- The damage meter's detail view by Healing splits a groupmate's heals by who they landed on: on self, on leader, on me (heals on you, exact; 0 if none) and on others; your own row, on self, on leader and on others. A cast's target is the biggest hp jump in the healer's room when their mana drops, as guessed since 4.4. Estimates show ~.
 - cdt heal report's commands are named for what they show: healedme (who healed you; was players) and healedall (groupmates' healing, estimated from the group data; was group). The damage meter's count, each healer's heals on self, the leader and others, is cdt dmg meter report healedgrp (or cdt report healedgrp over cdt listen).
 - cdt heal report sends one line to a channel, put last: your own heals; player <name>, their heals on self and on others; healedall, each groupmate's total healed and casts. Over the scope, all time by default. healedme stays on your screen. The tables on your screen are as before.
 - Over cdt listen: cdt report healedme|healedall|healedgrp [castsonly], customreport with healedme and healedall, and cdt heal report player <name> (the meter's count, broken down by player healed: on you exactly, the rest by each cast's likely target, ~), on say, gtell and spouse. The cdt help reply lists them.

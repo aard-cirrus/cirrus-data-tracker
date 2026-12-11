@@ -5,7 +5,7 @@ the only data tracking aardwolf plugin you need
 what you earn, deal, take and heal, as it happens, into a local SQLite database,
 and turns it into reports, rates, projections and live meter windows.
 
-Current version: **4.7.1** (database v43). Type `cdt help` in game for the command
+Current version: **4.8.3** (database v43). Type `cdt help` in game for the command
 list, and `cdt help <topic>` for any topic below.
 
 ---
@@ -89,8 +89,9 @@ read, never the stored data. Aardwolf's day resets at midnight US Eastern.
 |---|---|
 | `all` | everything recorded (the default for a type) |
 | `session` | since you logged in or reloaded the plugin |
+| `hour` | since the hour began (14:00), your timezone |
 | `day` / `week` / `month` / `year` | since midnight / your week start day / the 1st / January 1st, your timezone |
-| `aardday` / `aardweek` / `aardmonth` / `aardyear` | the same on Aardwolf's clock (US Eastern; weeks start Monday) |
+| `aardhour` / `aardday` / `aardweek` / `aardmonth` / `aardyear` | the same on Aardwolf's clock (US Eastern; weeks start Monday) |
 
 **Sessions and active time**: a session starts at login or plugin load and ends
 at logout, disconnect or reload. Active time is session time minus AFK time;
@@ -143,7 +144,8 @@ A type without a scope shows all time; the overview always needs a scope
 
 **Tables over time**: put a number before a scope for one row per period,
 newest first, up to 60: `cdt gains report qp 7day`, `cdt gains report 12 month`,
-`cdt gains report xp 10aardweek`. The running period is marked `*`, the best row
+`cdt gains report xp 10aardweek`, and `cdt gains report xp 12aardhour` for XP
+each of the last 12 hours on Aardwolf's clock. The running period is marked `*`, the best row
 is green, and the Average row counts only finished periods you played.
 
 **All-time views** end with period tables (today, this week, this month, this
@@ -266,8 +268,22 @@ line.
 Record earnings over a stretch of play by themselves. A **manual** one (start
 and stop yourself) and an **auto** one (runs for each double XP) can run
 together. The auto one runs for the double's length, as the game announces it:
-10 or 15 minutes for most, an hour for the million monsters double, which
-replaces any double already running (and the session's end with it).
+10 or 15 minutes for most, an hour for Aardwolf's birthday double XP (its
+birthday double QP hour starts no session), and an
+hour for the million monsters double, which replaces any double already
+running (and the session's end with it).
+Typing the game's `double` command also tells CDT: a double XP it missed (one
+that started while you were offline) starts the auto session for the time the
+game says is left, and double QP is noted. Typed it says none is running
+("Double exp is not currently running."), CDT ends a double XP it thought was on.
+CDT sends the `double` command itself (4.7.9) when it sees a double nothing
+announced (and once when you log in or reload; each reading the game gives
+rounded to the minute is followed by one more at the next game tick, for the
+exact time left): two kills in a row with a double XP bonus and no double known, or a
+quest paid double QP. The game's answer is the source of truth for what is
+running and for how long (mud-wide doubles only: that's all the command knows).
+At most every 20 seconds, and not again for 15 minutes for a kind the game said
+wasn't running.
 
 | Command | What it does |
 |---|---|
@@ -421,8 +437,8 @@ Healing), with prev/next arrows to step through players.
 - **Healing, group view**: each player's heals on you (yours on yourself on
   your row).
 - **Healing, detail view**: who a player's heals landed on (4.4.3). For a
-  groupmate: **on self**, **on leader**, **on others - you** (exact, from your
-  heal lines) and **on others - not you**; when you lead, **on leader - you**.
+  groupmate: **on self**, **on leader**, **on me** (their heals on you: exact,
+  from your heal lines; 0 if none) and **on others**.
   On your row: **on self**, **on leader**, **on others**, all exact. A
   groupmate's cast is put on whoever's hp jumped most in their room when their
   mana dropped; estimates show `~`. The leader is whoever leads the group now.
@@ -674,7 +690,12 @@ Turning one off only hides the line; data is still recorded.
 | `cdt events <event>` | one event's settings |
 | `cdt events <event> on\|off` | print it or not |
 | `cdt events <event> channel <ch>` | where it goes |
+| `cdt epicmode [on\|off\|status]` | epic mode: events that go to the group channel (`gt`, `gtell`, any short form) go to another channel instead (`spouse` unless you choose), so a 20-30 person epic's group channel stays quiet; off puts them back (your event channels are never changed); stays on across reloads |
+| `cdt epicmode channel <ch>` | where epic mode sends them: `spouse` (default), `echo` (your screen only), `ct`, `ft` or a channel you added; not the group channel |
 | `cdt events level <option>` / `powerup <option>` | which number the line shows |
+| `cdt events periodic every <interval>` | how often the periodic line comes: `5`, `10`, `15`, `20`, `30` minutes or `1h`, `2h`, `3h`, `4h`, `6h`, `8h`, `12h` (default `1h`); spans count from midnight on Aardwolf's time (US Eastern, 24-hour), so they always fall on the clock |
+| `cdt events periodic show\|hide <field>[,<field>...]` | what it shows: `xp`, `double`, `lvl`, `pup`, `qp`, `gold`, `tp`, `trains`, `kills`, `quests`, `cps`, `gqs`, `bloot` |
+| `cdt events periodic reset` | back to the default fields: `xp,lvl,pup,qp,gold,kills` |
 
 | Event | Fires on |
 |---|---|
@@ -688,6 +709,7 @@ Turning one off only hides the line; data is still recorded.
 | `goal` | a session goal reached |
 | `session` | a tracked session's summary (sent only when the channel isn't echo) |
 | `wrapup` | the day's totals when Aardwolf's day ends; if offline, up to 3 missed days on your next login |
+| `periodic` | your gains every hour (or the interval set), on the clock: `[Hourly 14:00-15:00] \| 4.2m xp \| 12 pup \| 312qp \| 1.1mg \| 840 kills`. Off until turned on (`hourly` also works). `lvl` and `pup` are left out at 0; an hour with nothing earned is skipped |
 
 **Level and powerup numbers**:
 
