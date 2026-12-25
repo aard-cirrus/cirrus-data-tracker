@@ -10,11 +10,11 @@
    save_state="y"
    date_written="2026-08-26 00:00:00"
    requires="4.73"
-   version="4.83"
+   version="4.84"
 >
 <description trim="y">
 <![CDATA[
-Cirrus Data Tracker v4.8.3
+Cirrus Data Tracker v4.8.4
 (patch releases put their third number into the plugin `version` attribute as
 a decimal digit -- 3.8.1 was 3.81 -- because MushClient parses it as a number.)
 
@@ -614,7 +614,7 @@ local sqlite3 = require("sqlite3")
 -- =============================================================================
 -- CONSTANTS
 -- =============================================================================
-local PLUGIN_VERSION = "4.8.3"
+local PLUGIN_VERSION = "4.8.4"
 local GMCP_HANDLER_ID = "3e7dedbe37e44942dd46d264"
 local DB_VERSION = 43
 
@@ -3006,7 +3006,16 @@ end
 -- os.time for a calendar table, read in the override timezone when one is set.
 function TZTime(t)
    local off = TZOffsetSeconds()
-   if not off then return os.time(t) end
+   if not off then
+      local ok, secs = pcall(os.time, t)
+      if ok and secs then return secs end
+      -- Some computers give os.time nothing for a calendar table. Work it out from
+      -- the clock's own offset instead of returning nil, which broke every caller.
+      local now = os.time()
+      local lt = TZDate("*t", now)
+      off = DaysFromCivil(lt.year, lt.month, lt.day) * 86400 + lt.hour * 3600
+         + lt.min * 60 + lt.sec - now
+   end
    return DaysFromCivil(t.year, t.month, t.day) * 86400 + (t.hour or 12) * 3600
       + (t.min or 0) * 60 + (t.sec or 0) - off
 end
@@ -6776,6 +6785,18 @@ function StartSession()
    DebugNote("Session started (id=" .. tostring(state.session.id) .. ")")
 end
 
+-- Runs one step of a shutdown (a disconnect, a reload, closing MUSHclient) so that a
+-- failure in it cannot stop the steps after it: the session still gets saved, the gags
+-- still get switched off, the database still gets closed. The failure is shown, so a
+-- bug still gets reported.
+function SafeStep(label, fn, ...)
+   local ok, err = pcall(fn, ...)
+   if not ok then
+      ColourNote("yellow", "", "[CDT] " .. label .. " failed, carrying on: " .. tostring(err))
+   end
+   return ok
+end
+
 function EndSession()
    if state.session.active_start > 0 and not state.session.afk then
       state.session.total_active_secs = state.session.total_active_secs +
@@ -6783,17 +6804,21 @@ function EndSession()
       state.session.active_start = 0
    end
 
-   SweepFights(true)                      -- a disconnect ends every open fight
-   FlushCombatBuffer()
-   FlushTakenBuffer()
-   FlushKillBuffer()
-   UpdateDailyTotals()
+   SafeStep("Closing the open fights", function() SweepFights(true) end)   -- a disconnect ends every open fight
+   SafeStep("Saving combat", function() FlushCombatBuffer() end)
+   SafeStep("Saving damage taken", function() FlushTakenBuffer() end)
+   SafeStep("Saving kills", function() FlushKillBuffer() end)
+   -- Today's totals are a summary: if they can't be written, the session itself is
+   -- still saved below.
+   SafeStep("Saving today's totals", function() UpdateDailyTotals() end)
 
    -- The game's double carries on through a reload, a disconnect or cdt reset
    -- session, so it isn't ended here: its record stays open, and DoubleResume
    -- looks at it when play resumes.
    if state.current.double_active then
-      DoubleLogEvent("the session ended (a disconnect, plugin reload or cdt reset session): double kept on")
+      SafeStep("Logging the double", function()
+         DoubleLogEvent("the session ended (a disconnect, plugin reload or cdt reset session): double kept on")
+      end)
    end
 
    if db and state.session.id > 0 then
@@ -28616,6 +28641,12 @@ end
 
 -- The change history, newest first: {version, db, title, {{heading, {bullets}}, ...}}.
 CHANGELOG = {
+   {version = "4.8.4", db = 43, title = "A disconnect no longer loses the session", sections = {
+      {"Fixed", {
+         "On some computers a disconnect (or a reload) raised a Lua error in UpdateDailyTotals and the session was never saved: its XP, gold and end time were lost. The computer's clock gave back nothing for midnight today. CDT now works that out itself.",
+         "A disconnect, a reload and closing MUSHclient now run each of their steps on its own: one failing can no longer stop the session being saved, the gags being switched off or the database being closed. The failure is shown in yellow so it can still be reported.",
+      }},
+   }},
    {version = "4.8.3", db = 43, title = "A typo no longer flips a listen channel", sections = {
       {"Fixed", {
          "cdt listen <channel> followed by a word that isn't on or off (cdt listen gtell of) switched the channel over instead of refusing. Now nothing changes and you see the usage. cdt listen <channel> on its own still toggles.",
@@ -29751,37 +29782,41 @@ function OnPluginConnect()
 end
 
 function OnPluginDisconnect()
-   NoteChannelSendBeforeDrop()
-   GroupLogFlush()
+   SafeStep("Noting the dropped channel send", function() NoteChannelSendBeforeDrop() end)
+   SafeStep("Saving the group log", function() GroupLogFlush() end)
    -- A chain cannot survive the connection dropping, so tear it down rather
    -- than leaving the gag enabled for the next session to inherit.
-   ResetTransientTriggerGroups()
+   SafeStep("Switching the gags off", function() ResetTransientTriggerGroups() end)
    if state.tracked.active then
-      FinalizeManualTrack()
+      SafeStep("Ending the tracked stretch", function() FinalizeManualTrack() end)
    end
    if state.tracked_auto.active then
-      FinalizeAutoTrack()
+      SafeStep("Ending the automatic track", function() FinalizeAutoTrack() end)
    end
-   if quest_pending then FinalizeQuestRecord() end
-   FlushWorthOther()
+   if quest_pending then SafeStep("Saving the quest", function() FinalizeQuestRecord() end) end
+   SafeStep("Saving other worth", function() FlushWorthOther() end)
    -- A connection that never got past the login prompts had no session to end.
-   if game_session_started then EndSession() end
+   if game_session_started then SafeStep("Ending the session", function() EndSession() end) end
    game_session_started = false
    game_state = nil
 end
 
 function OnPluginClose()
-   GroupLogClose()
-   WindowShow(win, false)
-   WindowShow(dmg_win, false)
-   if state.tracked.active then FinalizeManualTrack() end
-   if state.tracked_auto.active then FinalizeAutoTrack() end
-   if game_session_started then EndSession() end
+   SafeStep("Closing the group log", function() GroupLogClose() end)
+   SafeStep("Hiding the windows", function()
+      WindowShow(win, false)
+      WindowShow(dmg_win, false)
+   end)
+   if state.tracked.active then SafeStep("Ending the tracked stretch", function() FinalizeManualTrack() end) end
+   if state.tracked_auto.active then SafeStep("Ending the automatic track", function() FinalizeAutoTrack() end) end
+   if game_session_started then SafeStep("Ending the session", function() EndSession() end) end
    if double_log.file then
-      DoubleLogWrite("CDT ", "capture closed: plugin closed")
-      DoubleLogClose()
+      SafeStep("Closing the double log", function()
+         DoubleLogWrite("CDT ", "capture closed: plugin closed")
+         DoubleLogClose()
+      end)
    end
-   db_close()
+   SafeStep("Closing the database", function() db_close() end)
 end
 
 function OnPluginEnable()

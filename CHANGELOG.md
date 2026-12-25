@@ -2,6 +2,15 @@
 
 Newest first. The database version is shown for each release; an upgrade backs the database up first.
 
+## 4.8.4 - A disconnect no longer loses the session
+
+Database version: 43
+
+### Fixed
+
+- On some computers a disconnect (or a reload) raised a Lua error in UpdateDailyTotals and the session was never saved: its XP, gold and end time were lost. The computer's clock gave back nothing for midnight today. CDT now works that out itself.
+- A disconnect, a reload and closing MUSHclient now run each of their steps on its own: one failing can no longer stop the session being saved, the gags being switched off or the database being closed. The failure is shown in yellow so it can still be reported.
+
 ## 4.8.3 - A typo no longer flips a listen channel
 
 Database version: 43

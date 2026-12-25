@@ -1,9 +1,9 @@
 {
   "name": "Cirrus Data Tracker",
   "plugin_id": "c1770da7a4ac3e5f9b2d8c01",
-  "version": "4.8.3",
+  "version": "4.8.4",
   "db": 43,
-  "sha256": "6669a23abf40d14044445ea661d79235a3f91514a13ed9ddc114ce800dab5798",
+  "sha256": "314cc539da613e20603e42c51e61b20b19dc7662f1b32a515d100973e94edc5f",
   "file": "cirrus_data_tracker.xml",
-  "published": "2026-12-11T18:22Z"
+  "published": "2026-12-25T03:03Z"
 }
